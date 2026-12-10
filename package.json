@@ -1,0 +1,54 @@
+{
+  "name": "quantum-statevector-simulator",
+  "version": "1.0.0",
+  "description": "High-performance browser-native adaptive Quantum Statevector Simulator (JS, WebAssembly SIMD, Worker Threads, WebGPU)",
+  "type": "module",
+  "main": "./dist/quantum-simulator.umd.cjs",
+  "module": "./src/index.js",
+  "browser": "./dist/quantum-simulator.js",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "files": [
+    "dist/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "import": "./src/index.js",
+      "require": "./dist/quantum-simulator.umd.cjs",
+      "default": "./src/index.js"
+    },
+    "./quantum-circuit": {
+      "import": "./src/index.js",
+      "require": "./dist/quantum-simulator.umd.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.js",
+    "build:bundle": "node scripts/build-bundle.js",
+    "build": "npm run build:wasm && npm run build:bundle",
+    "test": "node --test test/*.test.js",
+    "test:browser": "node test/browser-runner.js",
+    "bench": "node benchmark/run-benchmarks.js",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "keywords": [
+    "quantum",
+    "quantum-computing",
+    "statevector",
+    "simulator",
+    "webassembly",
+    "simd",
+    "webgpu",
+    "qasm"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "wabt": "^1.0.39"
+  }
+}

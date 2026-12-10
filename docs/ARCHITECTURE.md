@@ -1,0 +1,142 @@
+# Quantum Statevector Simulator — Technical Architecture
+
+## 1. Layered Module Architecture
+
+The codebase is organized into cleanly decoupled layers with zero external runtime dependencies:
+
+```text
+src/
+├── errors.js                      # Typed error hierarchy (ValidationError, MemoryLimitError, etc.)
+├── index.js                       # Public ESM entry point (QuantumCircuit, engine utilities, errors)
+├── index.cjs                      # CommonJS shim with ESM-to-UMD fallback for Node 18/20/22+
+├── math/
+│   ├── safe-expr.js               # Safe recursive-descent math expression parser & evaluator (no eval)
+│   └── complex-matrix.js          # Complex matrix algebra, unitarity checks, Euler ZYZ, gate matrices
+├── ir/
+│   ├── gate-definitions.js        # 55 built-in gate definitions & multi-format alias tables
+│   ├── circuit-ir.js              # Compact flat IR (op type, targets, controls, matrices, creg conditions)
+│   └── optimizer.js               # Identity/barrier elimination, gate cancellation, diagonal & cost-based fusion
+├── memory/
+│   ├── capability-probe.js        # Runtime detection (WASM, SIMD, SAB, Workers, WebGPU, cores, RAM)
+│   └── state-buffer.js            # Memory estimation, safety limits, aligned buffer pooling & cleanup
+├── kernels/
+│   ├── js-kernels.js              # High-speed TypedArray specialized & fused N-qubit JS kernels
+│   ├── wasm-bytes.js              # Precompiled WASM SIMD, threaded SIMD & scalar binaries (from scripts/build-wasm.js)
+│   └── wasm-backend.js            # WASM & WASM-SIMD execution backend + memory bridge
+├── sampling/
+│   └── measurement.js             # Probabilities, partial trace, collapse, single-pass sorted CDF sampling
+├── workers/
+│   ├── webgpu-backend.js          # Optional WGSL WebGPU compute backend (float32, async execution)
+│   └── worker-runtime.js          # SharedArrayBuffer parallel worker pool (browser Web Worker & Node worker_threads)
+├── backends/
+│   └── backend-selector.js        # Adaptive capability-driven backend selection & fallback
+├── parsers/
+│   ├── qasm-parser.js             # Zero-dependency OpenQASM 2.0 lexer/parser & custom gate expander
+│   ├── quil-parser.js             # Quil parser (gates, DEFGATE, DEFCIRCUIT, DECLARE, MEASURE, RESET, FENCE)
+│   ├── qobj-parser.js             # Qobj JSON importer (bfunc, conditionals, measure)
+│   ├── ionq-parser.js             # IonQ JSON importer
+│   └── raw-serializer.js          # Raw program serializer & importer (importRaw / exportRaw)
+├── exporters/
+│   ├── expr-format.js             # Safe AST expression formatting & Jupyter notebook builders
+│   ├── gate-metadata.js           # Export metadata templates for Qiskit, Cirq, CUDA-Q, Q#, Braket, QuEST, PyQuil, AQASM, SVG
+│   ├── code-exporters.js          # Multi-target code generators (QASM, Quil, JS, Qiskit, CUDA-Q, Cirq, TFQ, Q#, QuEST, PyQuil, AQASM, Braket)
+│   └── json-svg-exporters.js      # Qobj, IonQ, Quirk, Generator dataset & themed SVG circuit renderers
+└── compat/
+    ├── state-proxy.js             # Zero-copy lazy Proxy exposing sparse circuit.state dictionary semantics
+    └── quantum-circuit.js         # Primary public QuantumCircuit API orchestration class
+```
+
+---
+
+## 2. Statevector Representation & Memory Strategy
+
+### Layout Choice: Interleaved Complex Pairs (`[re_0, im_0, re_1, im_1, ...]`)
+- **Complex64 (Default, `precision: "float32"`):** `Float32Array` of length `2^(n+1)` (`2^n × 8` bytes, up to `27` qubits in `1 GiB`), unlocking WebGPU compute & 2-complex `f32x4` WASM SIMD kernels.
+- **Complex128 (Optional, `precision: "float64"`):** `Float64Array` of length `2^(n+1)` (`2^n × 16` bytes), naturally 16-byte aligned in `ArrayBuffer` / `SharedArrayBuffer` / `WebAssembly.Memory`.
+- **Advantages over Split Real/Imag (`SoA`):**
+  1. Single allocation and single base pointer (`buf[2*i]`, `buf[2*i+1]`).
+  2. Each complex amplitude `(re, im)` occupies contiguous bytes in the same cache line (half the TLB & cache-stream misses on strided multi-qubit gates).
+  3. Direct `v128.load` / `v128.store` mapping to WebAssembly `f32x4` (two complex numbers per SIMD register) and `f64x2` (one complex number per SIMD register), plus direct alignment with WGSL `vec2<f32>`.
+
+### Memory Safety & Reuse
+- **Pre-allocation estimation:** Before allocating `2^n × bytesPerAmplitude`, check against configured `maxQubits` (default `27`) / `maxMemoryBytes`, `navigator.deviceMemory` heuristics (browser) or `os.totalmem()` (Node), and WebAssembly linear memory limits (`<= 2 GiB`).
+- **Buffer pooling / in-place reuse:** `StateBuffer` reuses allocated typed/WASM buffers across repeated `run()` calls and across dynamic multishot re-executions (`measureAllMultishot`) when `numQubits` and `precision` do not grow, and exposes `.dispose()` to release large buffers promptly.
+- **Lazy `circuit.state` Proxy:** Never materializes `2^n` JS objects unless a caller explicitly calls `stateAsArray()`, `stateAsSimpleArray()`, or enumerates `circuit.state`.
+
+---
+
+## 3. High-Performance Gate Execution & Fusion
+
+### Qubit Indexing Convention
+- Internal engine uses **little-endian qubit indexing** (`wire 0` = bit `0`, `wire k` = bit `k`), matching Qiskit conventions.
+- When `reverseBitOrder === true`, wire `w` is mapped once during IR lowering to `(numQubits - 1) - w`.
+- Gate matrices defined with `wires[0]` as MSB of `U` are mapped once per unique gate to LSB-first `[w_{k-1}, ..., w_0]` or dispatched directly to specialized kernels.
+
+### Specialized `O(2^n)` & Subspace `O(2^{n-c})` Kernels
+1. **Single-Qubit Specialized Kernels:**
+   - `id`: eliminated in IR optimization.
+   - `x`, `y`: pure swaps / sign flips (0 multiplies).
+   - `z`, `s`, `sdg`: half-space (`0.5 × 2^n`) phase updates (`s`/`sdg` need 0 multiplies).
+   - `u1`/`t`/`tdg`/`r2`/`r4`/`r8`: half-space diagonal phase multiply (`0.5 × 2^n` complex multiplies).
+   - `rz`/`vz`: diagonal 2-element phase multiply (no cross-terms).
+   - `h`: specialized `invSqrt2 * (a0 ± a1)` butterfly (4 real muls vs 16 for generic 2×2).
+   - `rx`, `ry`: real/pure-imag structured butterflies (halved FLOPs).
+   - Generic `2×2` (`u2`, `u3`, `srn`, `srndg`, `gpi`, `gpi2`, fused 1q): SIMD `f64x2` / `f32x4` kernel.
+2. **Two-Qubit & Controlled Kernels:**
+   - `swap`: `0.25 × 2^n` pair swaps (0 FLOPs).
+   - `cx`, `cy`, `cz`, `ch`, `csrn`, `crx`, `cry`, `crz`, `cu1`, `cu2`, `cu3`, `cs`, `ct`, `csdg`, `ctdg`: Qiskit Aer `index0`-style subspace traversal over only `2^{n-1}` / `2^{n-2}` / `2^{n-c}` indices where control bit(s) == 1.
+   - `ccx`, `cswap`, `mcx`: direct `O(2^{n-c})` subspace kernels without circuit decomposition overhead.
+   - `xx`, `yy`, `iswap`, `srswap`, `xy`: 2×2 subspace butterflies on `(00,11)` / `(01,10)` instead of dense 4×4 matrix multiplication.
+   - `zz` & multi-qubit diagonal gates: in-place diagonal scaling without temp caches.
+3. **N-Qubit Fused Unitary (`k = 2..4` qubits):**
+   - Stack/header small scratch array (`4..16` complex values) loaded once per `index0` tuple, multiplied by fused `2^k × 2^k` unitary, stored once.
+
+### Circuit Optimization & Intelligent Gate Fusion
+1. **Dead-Op & Algebraic Simplification:**
+   - Remove `id` and redundant `barrier` nodes (preserving barriers when `preserveCallbacks` / classical boundaries require).
+   - Merge consecutive 1-qubit gates on the same qubit into a single 2×2 unitary (or `rz`+`rz` angle addition, `x`+`x` cancellation, `h`+`h` cancellation).
+2. **Diagonal Gate Fusion:**
+   - Combine adjacent commuting diagonal gates (`rz`, `u1`, `s`, `t`, `z`, `cu1`, `cz`, `zz`, `crz`, etc.) acting on `<= maxFusedQubits` into a single diagonal operation (accelerating QFT and QAOA/Ising workloads).
+3. **Cost-Based N-Qubit Fusion:**
+   - Enabled above `fusionThreshold` (`10` default; `maxFusedQubits = 2..4` in `float64`, `1` on CPU `float32`) using a dynamic-programming cost model balancing memory bandwidth against `2^{2k}` compute cost.
+
+---
+
+## 4. Adaptive Backend Selection
+
+At startup, `CapabilityProbe` inspects the runtime environment (browser or Node.js) and builds a hardware capability profile:
+
+| Backend | Requirements | Synchronous `run()` | Async `runAsync()` | Typical Sweet Spot |
+|---|---|---|---|---|
+| `wasm-threads` | WASM + SIMD + `SharedArrayBuffer` + Workers (`cores > 1`) | No (requires `runAsync()`) | Yes | `n >= 16` on multi-core CPUs |
+| `wasm-simd` | WASM + `v128` SIMD | Yes (once compiled / sync if allowed) | Yes | `n = 8..15` single-thread |
+| `wasm` | WASM baseline | Yes | Yes | Older runtimes without WASM SIMD |
+| `js` | Always available | Yes | Yes | Small circuits (`n <= 7`) & universal fallback |
+| `webgpu` | `navigator.gpu` adapter + device | No (GPU is async) | Yes (deep `float32`, `n >= 16`, `opCount >= 40`) | Large deep `float32` circuits within `maxStorageBufferBindingSize` |
+
+**Selection Policy:**
+- Small circuits (`n <= 7`, `<= 128` amplitudes): `js` backend avoids WASM call/marshaling overhead for sub-millisecond circuits.
+- Async `float32` GPU candidates (`n >= 16`, `opCount >= 40` within WebGPU storage limits): `webgpu`.
+- Async multi-core (`n >= parallelThreshold`): `wasm-threads`.
+- Medium circuits (`8 <= n < parallelThreshold`): `wasm-simd` -> `wasm` -> `js`.
+- Pinning an unavailable backend explicitly throws `CapabilityError`.
+
+---
+
+## 5. Measurement & Shot Sampling
+
+- **Marginal probabilities (`probabilities()`):** Single linear `O(2^n)` pass accumulating `P(q_w = 1)` across all wires simultaneously.
+- **Single-shot collapse (`measure()`, `measureAll()`, `resetQubit()`):** Single-pass CDF scan (`O(2^n)`) ignoring cancellation residual noise (`p <= 1e-26`), with in-place projection + renormalization.
+- **High-throughput multishot (`measureAllMultishot(shots)`):**
+  - **Static circuits:** Generate `shots` uniform floats, sort ascending (`O(shots log shots)`), and perform **one single `O(2^n)` sweep** over the statevector (`O(2^n + shots log shots)` total time, zero `O(2^n)` auxiliary buffers).
+  - **Dynamic circuits:** Reuse the compiled IR and pooled `StateBuffer` across shots (`O(shots × circuit_cost)` with zero re-parsing or re-allocation).
+
+---
+
+## 6. Build Pipeline & Distribution Bundles
+
+1. **`npm run build:wasm`** (`scripts/build-wasm.js`): Synthesizes WebAssembly Text (WAT) kernels for `simd`, `simdThreads`, and `scalar`, compiles via `wabt`, and embeds compact base64 binaries directly inside `src/kernels/wasm-bytes.js` for zero-fetch synchronous/asynchronous loading.
+2. **`npm run build:bundle`** (`scripts/build-bundle.js`): Traces all 27 ESM modules from `src/index.js` and emits standalone zero-dependency targets:
+   - `dist/quantum-simulator.js` — Native ESM bundle (`export default`, named exports)
+   - `dist/quantum-simulator.umd.js` — Browser UMD (`window.QuantumCircuit`) / AMD / CJS
+   - `dist/quantum-simulator.umd.cjs` — Node.js CommonJS entrypoint referenced by `package.json` (`main`, `require`)

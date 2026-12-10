@@ -1,0 +1,392 @@
+/**
+ * WebAssembly & WebAssembly SIMD execution backend.
+ * Binds precompiled WASM modules directly to StateBuffer's linear WebAssembly.Memory
+ * with zero array copying between JS and WASM.
+ */
+
+import { WASM_BASE64, decodeBase64 } from "./wasm-bytes.js";
+import { WASM_HEADER_BYTES } from "../memory/state-buffer.js";
+import { detectCapabilities } from "../memory/capability-probe.js";
+import * as jsKernels from "./js-kernels.js";
+
+const HDR_MAT_BYTES = 0;
+const HDR_SORTED_Q_BYTES = 4096;
+const HDR_OFFSETS_BYTES = 4224;
+const HDR_SCRATCH_BYTES = 4480;
+
+const compiledModules = {
+  simd: null,
+  simdThreads: null,
+  scalar: null
+};
+
+const compilePromises = {
+  simd: null,
+  simdThreads: null,
+  scalar: null
+};
+
+/**
+ * Compile a WASM variant asynchronously (works in all browsers regardless of module byte size).
+ * @param {"simd"|"simdThreads"|"scalar"} variant
+ * @returns {Promise<WebAssembly.Module|null>}
+ */
+export async function compileWasmVariantAsync(variant) {
+  if (compiledModules[variant]) return compiledModules[variant];
+  if (compilePromises[variant]) return compilePromises[variant];
+
+  const caps = detectCapabilities();
+  if (!caps.hasWasm) return null;
+  if ((variant === "simd" || variant === "simdThreads") && !caps.hasWasmSimd) return null;
+  if (variant === "simdThreads" && !caps.hasSharedMemory) return null;
+
+  compilePromises[variant] = (async () => {
+    try {
+      const bytes = decodeBase64(WASM_BASE64[variant]);
+      const mod = await WebAssembly.compile(bytes);
+      compiledModules[variant] = mod;
+      return mod;
+    } catch {
+      return null;
+    }
+  })();
+
+  return compilePromises[variant];
+}
+
+/**
+ * Attempt synchronous compilation of a WASM variant.
+ * Returns null gracefully if the browser main thread disallows synchronous compilation > 4 KB.
+ * @param {"simd"|"simdThreads"|"scalar"} variant
+ * @returns {WebAssembly.Module|null}
+ */
+export function getOrCompileWasmSync(variant) {
+  if (compiledModules[variant]) return compiledModules[variant];
+  const caps = detectCapabilities();
+  if (!caps.hasWasm) return null;
+  if ((variant === "simd" || variant === "simdThreads") && !caps.hasWasmSimd) return null;
+  if (variant === "simdThreads" && !caps.hasSharedMemory) return null;
+
+  try {
+    const bytes = decodeBase64(WASM_BASE64[variant]);
+    const mod = new WebAssembly.Module(bytes);
+    compiledModules[variant] = mod;
+    return mod;
+  } catch {
+    // Trigger background async compile so subsequent synchronous runs have it ready
+    compileWasmVariantAsync(variant);
+    return null;
+  }
+}
+
+export async function warmUpWasmAsync() {
+  const caps = detectCapabilities();
+  const tasks = [];
+  if (caps.hasWasmSimd) tasks.push(compileWasmVariantAsync("simd"));
+  if (caps.hasMultithreading) tasks.push(compileWasmVariantAsync("simdThreads"));
+  if (caps.hasWasm && !caps.hasWasmSimd) tasks.push(compileWasmVariantAsync("scalar"));
+  await Promise.all(tasks);
+}
+
+// Kick off non-blocking background compilation in browser environments immediately
+if (typeof WebAssembly === "object" && typeof WebAssembly.compile === "function") {
+  const caps = detectCapabilities();
+  if (caps.hasWasmSimd) compileWasmVariantAsync("simd");
+  else if (caps.hasWasm) compileWasmVariantAsync("scalar");
+}
+
+/**
+ * Stateful WASM instance bound to a specific WebAssembly.Memory.
+ */
+export class WasmExecutor {
+  /**
+   * @param {"simd"|"simdThreads"|"scalar"} variant
+   */
+  constructor(variant = "simd") {
+    this.variant = variant;
+    this.module = null;
+    this.instance = null;
+    this.boundMemory = null;
+    this.cachedBuffer = null;
+    this.hdrF64 = null;
+    this.hdrI32 = null;
+  }
+
+  ensureInstance(wasmMemory) {
+    if (!this.module) {
+      this.module = getOrCompileWasmSync(this.variant);
+      if (!this.module) return false;
+    }
+    if (this.instance && this.boundMemory === wasmMemory) {
+      return true;
+    }
+    this.instance = new WebAssembly.Instance(this.module, { env: { memory: wasmMemory } });
+    this.boundMemory = wasmMemory;
+    this.cachedBuffer = null;
+    return true;
+  }
+
+  _syncHeaderViews(wasmMemory) {
+    if (this.cachedBuffer !== wasmMemory.buffer) {
+      this.cachedBuffer = wasmMemory.buffer;
+      this.hdrF64 = new Float64Array(this.cachedBuffer, HDR_MAT_BYTES, 512);
+      this.hdrI32 = new Int32Array(this.cachedBuffer, HDR_SORTED_Q_BYTES, 96); // covers sortedQubits (32) + offsets (64)
+    }
+  }
+
+  _writeSortedAndOffsets(qubits) {
+    const k = qubits.length;
+    const sorted = qubits.slice(0).sort((a, b) => a - b);
+    const hdrI32 = this.hdrI32;
+    for (let i = 0; i < k; i++) {
+      hdrI32[i] = sorted[i];
+    }
+    const offBase = (HDR_OFFSETS_BYTES - HDR_SORTED_Q_BYTES) >> 2;
+    hdrI32[offBase] = 0;
+    for (let bit = 0; bit < k; bit++) {
+      const half = 1 << bit;
+      const qMask = 1 << qubits[bit];
+      for (let j = 0; j < half; j++) {
+        hdrI32[offBase + half + j] = hdrI32[offBase + j] | qMask;
+      }
+    }
+  }
+
+  _writeSorted(qubits) {
+    const sorted = qubits.slice(0).sort((a, b) => a - b);
+    for (let i = 0; i < sorted.length; i++) {
+      this.hdrI32[i] = sorted[i];
+    }
+  }
+
+  /**
+   * Execute a single compiled operation on StateBuffer using WASM exports (or JS fallback for ops not in WASM f32).
+   * @param {object} op
+   * @param {import("../memory/state-buffer.js").StateBuffer} stateBuffer
+   */
+  applyOp(op, stateBuffer) {
+    const n = stateBuffer.numQubits;
+    const precision = stateBuffer.precision;
+    const view = stateBuffer.refreshView();
+
+    // Note: scalar/f32 variants fall back cleanly to JS kernels for ops without specialized WASM exports
+    if (precision !== "float64") {
+      return this._applyF32Op(op, stateBuffer, view);
+    }
+
+    if (!this.ensureInstance(stateBuffer.wasmMemory)) {
+      return applyOpOnViewJS(op, view, n);
+    }
+    this._syncHeaderViews(stateBuffer.wasmMemory);
+    const ex = this.instance.exports;
+    const dataPtr = WASM_HEADER_BYTES;
+    const halfN = 1 << (n - 1);
+    const qtrN = n >= 2 ? (1 << (n - 2)) : 0;
+
+    switch (op.kind) {
+      case "x": ex.apply_x_f64(dataPtr, op.q, 0, halfN); return;
+      case "z": ex.apply_z_f64(dataPtr, op.q, 0, halfN); return;
+      case "h": ex.apply_h_f64(dataPtr, op.q, 0, halfN); return;
+      case "s": ex.apply_phase_f64(dataPtr, op.q, 0, 1, 0, halfN); return;
+      case "sdg": ex.apply_phase_f64(dataPtr, op.q, 0, -1, 0, halfN); return;
+      case "phase1q": ex.apply_phase_f64(dataPtr, op.q, op.cosL, op.sinL, 0, halfN); return;
+      case "y":
+        if (ex.apply_y_f64) { ex.apply_y_f64(dataPtr, op.q, 0, halfN); return; }
+        break;
+      case "rx":
+        if (ex.apply_rx_f64) { ex.apply_rx_f64(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+        break;
+      case "ry":
+        if (ex.apply_ry_f64) { ex.apply_ry_f64(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+        break;
+      case "rz":
+        if (ex.apply_rz_f64) { ex.apply_rz_f64(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+        break;
+      case "u2x2":
+        this.hdrF64.set(op.mat, 0);
+        ex.apply_u2x2_f64(dataPtr, op.q, 0, halfN);
+        return;
+      case "cx":
+        ex.apply_cx_f64(dataPtr, op.ctrl, op.tgt, 0, qtrN);
+        return;
+      case "cp":
+        ex.apply_cp_f64(dataPtr, op.q0, op.q1, op.cosL, op.sinL, 0, qtrN);
+        return;
+      case "cz":
+        if (ex.apply_cz_f64) { ex.apply_cz_f64(dataPtr, op.q0, op.q1, 0, qtrN); return; }
+        break;
+      case "swap":
+        if (ex.apply_swap_f64) { ex.apply_swap_f64(dataPtr, op.q0, op.q1, 0, qtrN); return; }
+        break;
+      case "ccx":
+        if (ex.apply_mcx_f64 && n >= 3) {
+          this._writeSorted([op.c0, op.c1, op.tgt]);
+          ex.apply_mcx_f64(dataPtr, 3, (1 << op.c0) | (1 << op.c1), 1 << op.tgt, 0, 1 << (n - 3));
+          return;
+        }
+        break;
+      case "mcx":
+        if (ex.apply_mcx_f64 && op.allQubits.length <= 16) {
+          this._writeSorted(op.allQubits);
+          ex.apply_mcx_f64(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
+          return;
+        }
+        break;
+      case "cu2x2":
+        if (ex.apply_controlled_u2x2_f64 && op.allQubits.length <= 16) {
+          this.hdrF64.set(op.mat, 0);
+          this._writeSorted(op.allQubits);
+          ex.apply_controlled_u2x2_f64(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
+          return;
+        }
+        break;
+      case "diagn":
+        if (ex.apply_diag_n_f64 && op.qubits.length <= 5) {
+          this.hdrF64.set(op.diag, 0);
+          this._writeSortedAndOffsets(op.qubits);
+          ex.apply_diag_n_f64(dataPtr, op.qubits.length, 0, 1 << (n - op.qubits.length));
+          return;
+        }
+        break;
+      case "matn":
+        if (op.qubits.length === 2 && ex.apply_mat_2q_f64) {
+          this.hdrF64.set(op.mat, 0);
+          ex.apply_mat_2q_f64(dataPtr, op.qubits[0], op.qubits[1], 0, qtrN);
+          return;
+        }
+        if (ex.apply_mat_n_f64 && op.qubits.length <= 4) {
+          this.hdrF64.set(op.mat, 0);
+          this._writeSortedAndOffsets(op.qubits);
+          ex.apply_mat_n_f64(dataPtr, op.qubits.length, HDR_SCRATCH_BYTES, 0, 1 << (n - op.qubits.length));
+          return;
+        }
+        break;
+      default:
+        break;
+    }
+
+    // Fallback to JS kernel on the exact same memory view
+    applyOpOnViewJS(op, view, n);
+  }
+
+  _applyF32Op(op, stateBuffer, view) {
+    if (this.ensureInstance(stateBuffer.wasmMemory)) {
+      this._syncHeaderViews(stateBuffer.wasmMemory);
+      const ex = this.instance.exports;
+      const dataPtr = WASM_HEADER_BYTES;
+      const n = stateBuffer.numQubits;
+      const halfN = 1 << (n - 1);
+      const qtrN = n >= 2 ? (1 << (n - 2)) : 0;
+      if (op.kind === "h" && ex.apply_h_f32) {
+        ex.apply_h_f32(dataPtr, op.q, 0, halfN);
+        return;
+      }
+      if (op.kind === "u2x2" && ex.apply_u2x2_f32) {
+        this.hdrF64.set(op.mat, 0);
+        ex.apply_u2x2_f32(dataPtr, op.q, 0, halfN);
+        return;
+      }
+      if (op.kind === "cx" && ex.apply_cx_f32) {
+        ex.apply_cx_f32(dataPtr, op.ctrl, op.tgt, 0, qtrN);
+        return;
+      }
+      if (op.kind === "cz" && ex.apply_cz_f32) {
+        ex.apply_cz_f32(dataPtr, op.q0, op.q1, 0, qtrN);
+        return;
+      }
+      if (op.kind === "cp" && ex.apply_cp_f32) {
+        ex.apply_cp_f32(dataPtr, op.q0, op.q1, op.cosL, op.sinL, 0, qtrN);
+        return;
+      }
+    }
+    applyOpOnViewJS(op, view, stateBuffer.numQubits);
+  }
+
+  /**
+   * Compute marginal probability P(q == 1) using WASM SIMD if available.
+   */
+  qubitProb1(stateBuffer, q) {
+    const n = stateBuffer.numQubits;
+    const view = stateBuffer.refreshView();
+    if (stateBuffer.precision === "float64" && this.ensureInstance(stateBuffer.wasmMemory)) {
+      const ex = this.instance.exports;
+      if (ex.qubit_prob1_f64) {
+        return ex.qubit_prob1_f64(WASM_HEADER_BYTES, q, 0, 1 << (n - 1));
+      }
+    }
+    const N = 1 << n;
+    const stride = 1 << q;
+    const step = stride << 1;
+    let p = 0;
+    for (let base = stride; base < N; base += step) {
+      const end = base + stride;
+      for (let j = base; j < end; j++) {
+        const idx = j * 2;
+        const r = view[idx];
+        const im = view[idx + 1];
+        p += r * r + im * im;
+      }
+    }
+    return p;
+  }
+
+  /**
+   * Compute total norm sum |amp|^2 using WASM SIMD if available.
+   */
+  norm(stateBuffer) {
+    const n = stateBuffer.numQubits;
+    const view = stateBuffer.refreshView();
+    const N = 1 << n;
+    if (stateBuffer.precision === "float64" && this.ensureInstance(stateBuffer.wasmMemory)) {
+      const ex = this.instance.exports;
+      if (ex.sum_prob_range_f64) {
+        return ex.sum_prob_range_f64(WASM_HEADER_BYTES, 0, N);
+      }
+    }
+    let acc = 0;
+    for (let i = 0; i < N * 2; i += 2) {
+      const r = view[i];
+      const im = view[i + 1];
+      acc += r * r + im * im;
+    }
+    return acc;
+  }
+}
+
+/**
+ * Execute an IR gate op directly on a Float64Array / Float32Array view using JS kernels.
+ */
+export function applyOpOnViewJS(op, view, numQubits) {
+  switch (op.kind) {
+    case "nop":
+    case "barrier":
+      return;
+    case "x": jsKernels.applyX(view, numQubits, op.q); return;
+    case "y": jsKernels.applyY(view, numQubits, op.q); return;
+    case "z": jsKernels.applyZ(view, numQubits, op.q); return;
+    case "s": jsKernels.applyS(view, numQubits, op.q, 1); return;
+    case "sdg": jsKernels.applyS(view, numQubits, op.q, -1); return;
+    case "phase1q": jsKernels.applyPhase1Q(view, numQubits, op.q, op.cosL, op.sinL); return;
+    case "h": jsKernels.applyH(view, numQubits, op.q); return;
+    case "rx": jsKernels.applyRX(view, numQubits, op.q, op.c, op.s); return;
+    case "ry": jsKernels.applyRY(view, numQubits, op.q, op.c, op.s); return;
+    case "rz": jsKernels.applyRZ(view, numQubits, op.q, op.c, op.s); return;
+    case "u2x2": jsKernels.apply1QMatrix(view, numQubits, op.q, op.mat); return;
+    case "cx": jsKernels.applyCX(view, numQubits, op.ctrl, op.tgt); return;
+    case "cz": jsKernels.applyCZ(view, numQubits, op.q0, op.q1); return;
+    case "cp": jsKernels.applyCP(view, numQubits, op.q0, op.q1, op.cosL, op.sinL); return;
+    case "swap": jsKernels.applySwap(view, numQubits, op.q0, op.q1); return;
+    case "ccx": jsKernels.applyCCX(view, numQubits, op.c0, op.c1, op.tgt); return;
+    case "cswap": jsKernels.applyCSwap(view, numQubits, op.ctrl, op.q0, op.q1); return;
+    case "mcx": jsKernels.applyMCX(view, numQubits, op.ctrls, op.tgt, op.ctrlValMask); return;
+    case "cu2x2": jsKernels.applyControlled1Q(view, numQubits, op.ctrls, op.tgt, op.mat); return;
+    case "xx": jsKernels.applyXX(view, numQubits, op.q0, op.q1, op.c, op.s); return;
+    case "yy": jsKernels.applyYY(view, numQubits, op.q0, op.q1, op.c, op.s); return;
+    case "zz": jsKernels.applyZZ(view, numQubits, op.q0, op.q1, op.c, op.s); return;
+    case "sub0110": jsKernels.applySubspace0110(view, numQubits, op.q0, op.q1, op.mat); return;
+    case "diagn": jsKernels.applyDiagonalN(view, numQubits, op.qubits, op.diag); return;
+    case "matn": jsKernels.applyMatrixN(view, numQubits, op.qubits, op.mat); return;
+    default:
+      throw new Error(`Unsupported kernel op kind "${op.kind}".`);
+  }
+}
