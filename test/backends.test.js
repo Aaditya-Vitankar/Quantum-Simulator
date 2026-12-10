@@ -41,34 +41,36 @@ function buildTestWorkload(n, includeMultiQubit = true) {
   return qc;
 }
 
+function buildCrossBackendCircuit(n) {
+  const c = new QuantumCircuit(n);
+  let col = 0;
+  for (let q = 0; q < n; q++) c.addGate("h", col, q);
+  col++;
+  for (let q = 0; q < n - 1; q++) {
+    c.addGate("cx", col++, [q, q + 1]);
+    c.addGate("cu1", col++, [q, (q + 2) % n], { params: { lambda: 0.41 * (q + 1) } });
+    c.addGate("cz", col++, [(q + 1) % n, q]);
+  }
+  for (let q = 0; q < n; q++) {
+    c.addGate("rx", col, q, { params: { theta: 0.33 * (q + 1) } });
+    c.addGate("ry", col + 1, q, { params: { theta: 0.21 * (q + 1) } });
+    c.addGate("s", col + 2, q);
+    c.addGate("sdg", col + 3, q);
+    c.addGate("t", col + 4, q);
+    c.addGate("u2", col + 5, q, { params: { phi: 0.12, lambda: 0.77 } });
+  }
+  col += 6;
+  c.addGate("swap", col++, [0, n - 1]);
+  c.addGate("ccx", col++, [0, 1, 2]);
+  c.addGate("crx", col++, [2, 5], { params: { theta: 0.65 } });
+  c.addGate("xx", col++, [3, 4], { params: { theta: 0.52 } });
+  c.addGate("cswap", col++, [1, 4, 6]);
+  return c;
+}
+
 test("Cross-backend equivalence: js vs wasm vs wasm-simd vs wasm-threads (f64)", async () => {
   const n = 11; // > 256 pairs so threads slice cleanly across all workers
-  const make = () => {
-    const c = new QuantumCircuit(n);
-    let col = 0;
-    for (let q = 0; q < n; q++) c.addGate("h", col, q);
-    col++;
-    for (let q = 0; q < n - 1; q++) {
-      c.addGate("cx", col++, [q, q + 1]);
-      c.addGate("cu1", col++, [q, (q + 2) % n], { params: { lambda: 0.41 * (q + 1) } });
-      c.addGate("cz", col++, [(q + 1) % n, q]);
-    }
-    for (let q = 0; q < n; q++) {
-      c.addGate("rx", col, q, { params: { theta: 0.33 * (q + 1) } });
-      c.addGate("ry", col + 1, q, { params: { theta: 0.21 * (q + 1) } });
-      c.addGate("s", col + 2, q);
-      c.addGate("sdg", col + 3, q);
-      c.addGate("t", col + 4, q);
-      c.addGate("u2", col + 5, q, { params: { phi: 0.12, lambda: 0.77 } });
-    }
-    col += 6;
-    c.addGate("swap", col++, [0, n - 1]);
-    c.addGate("ccx", col++, [0, 1, 2]);
-    c.addGate("crx", col++, [2, 5], { params: { theta: 0.65 } });
-    c.addGate("xx", col++, [3, 4], { params: { theta: 0.52 } });
-    c.addGate("cswap", col++, [1, 4, 6]);
-    return c;
-  };
+  const make = () => buildCrossBackendCircuit(n);
 
   const cJs = make();
   const cWasm = make();
@@ -89,49 +91,43 @@ test("Cross-backend equivalence: js vs wasm vs wasm-simd vs wasm-threads (f64)",
   assert.ok(maxStateDiff(vJs, vSimd) < 1e-12, "JS vs WASM-SIMD mismatch");
   assert.ok(maxStateDiff(vJs, vThreads) < 1e-12, "JS vs WASM-Threads mismatch");
 
-  // Also test 4-qubit diagonal + 2Q fusion inside wasm-threads directly
-  const cDiag = new QuantumCircuit(10);
-  for (let q = 0; q < 10; q++) cDiag.addGate("h", 0, q);
-  for (let rep = 0; rep < 3; rep++) {
-    cDiag.addGate("t", 1 + rep * 2, 0);
-    cDiag.addGate("s", 1 + rep * 2, 1);
-    cDiag.addGate("cz", 2 + rep * 2, [0, 1]);
-    cDiag.addGate("cu1", 2 + rep * 2, [2, 3], { params: { lambda: 0.5 } });
+  // Also test 4-qubit diagonal + multi-qubit fusion inside wasm-threads directly (float64 & float32)
+  for (const [precision, tol] of [["float64", 1e-12], ["float32", 2e-5]]) {
+    const cFused = new QuantumCircuit(11);
+    for (let q = 0; q < 11; q++) cFused.addGate("h", 0, q);
+    for (let rep = 0; rep < 3; rep++) {
+      cFused.addGate("t", 1 + rep * 4, 0);
+      cFused.addGate("s", 1 + rep * 4, 1);
+      cFused.addGate("cz", 2 + rep * 4, [0, 1]);
+      cFused.addGate("cu1", 2 + rep * 4, [2, 3], { params: { lambda: 0.5 } });
+      cFused.addGate("cx", 3 + rep * 4, [1, 2]);
+      cFused.addGate("ry", 4 + rep * 4, 3, { params: { theta: 0.4 } });
+    }
+    const cRef = new QuantumCircuit();
+    cRef.load(cFused.save());
+    cRef.run(null, { backend: "js", precision, fusion: false });
+    await cFused.runAsync(null, { backend: "wasm-threads", precision, fusion: true, fusionThreshold: 2, fusionMaxQubits: 4 });
+    assert.ok(maxStateDiff(cRef.getStatevectorView(), cFused.getStatevectorView()) < tol, `wasm-threads 4Q fused ${precision} mismatch`);
   }
-  const cDiagRef = new QuantumCircuit();
-  cDiagRef.load(cDiag.save());
-  cDiagRef.run(null, { backend: "js", precision: "float64", fusion: false });
-  await cDiag.runAsync(null, { backend: "wasm-threads", precision: "float64", fusion: true, fusionThreshold: 2 });
-  assert.ok(maxStateDiff(cDiagRef.getStatevectorView(), cDiag.getStatevectorView()) < 1e-12, "wasm-threads fused mismatch");
 });
 
 test("Cross-backend equivalence: float32 mode (js vs wasm-simd vs wasm-threads)", async () => {
-  const n = 10;
-  const make = () => {
-    const c = new QuantumCircuit(n);
-    for (let q = 0; q < n; q++) c.addGate("h", 0, q);
-    for (let q = 0; q < n - 1; q++) {
-      c.addGate("cx", q + 1, [q, q + 1]);
-      c.addGate("u3", q + 1, q, { params: { theta: 0.4, phi: 0.3, lambda: 0.2 } });
-    }
-    c.addGate("cz", 12, [0, 9]);
-    c.addGate("cu1", 13, [2, 5], { params: { lambda: 0.8 } });
-    return c;
-  };
+  const n = 11;
+  const make = () => buildCrossBackendCircuit(n);
 
   const c64 = make();
   const cJs32 = make();
   const cSimd32 = make();
   const cThr32 = make();
 
-  c64.run(null, { backend: "js", precision: "float64" });
-  cJs32.run(null, { backend: "js", precision: "float32" });
-  cSimd32.run(null, { backend: "wasm-simd", precision: "float32" });
-  await cThr32.runAsync(null, { backend: "wasm-threads", precision: "float32" });
+  c64.run(null, { backend: "js", precision: "float64", fusionThreshold: 2 });
+  cJs32.run(null, { backend: "js", precision: "float32", fusionThreshold: 2 });
+  cSimd32.run(null, { backend: "wasm-simd", precision: "float32", fusionThreshold: 2 });
+  await cThr32.runAsync(null, { backend: "wasm-threads", precision: "float32", fusionThreshold: 2 });
 
-  assert.ok(maxStateDiff(c64.getStatevectorView(), cJs32.getStatevectorView()) < 5e-6);
-  assert.ok(maxStateDiff(cJs32.getStatevectorView(), cSimd32.getStatevectorView()) < 1e-5);
-  assert.ok(maxStateDiff(cJs32.getStatevectorView(), cThr32.getStatevectorView()) < 1e-5);
+  assert.ok(maxStateDiff(c64.getStatevectorView(), cJs32.getStatevectorView()) < 1e-5);
+  assert.ok(maxStateDiff(cJs32.getStatevectorView(), cSimd32.getStatevectorView()) < 2e-5);
+  assert.ok(maxStateDiff(cJs32.getStatevectorView(), cThr32.getStatevectorView()) < 2e-5);
 });
 
 test("Adaptive backend selection policy & entry bundles parity", async () => {

@@ -1,7 +1,7 @@
 /**
  * Pure-JS safe expression formatter and shared exporter utilities.
  * Mirrors mathjs AST serialization (`math.parse(s).toString({ handler, replaceVars })`)
- * and QConvert notebook / script / indentation formatting without external dependencies or eval().
+ * and notebook / script / indentation formatting without external dependencies or eval().
  */
 
 const CONST_PREC = {

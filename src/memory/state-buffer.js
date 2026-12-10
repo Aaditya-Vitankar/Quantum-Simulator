@@ -6,7 +6,7 @@ import { MemoryLimitError, ValidationError } from "../errors.js";
 import { detectCapabilities } from "./capability-probe.js";
 
 export const WASM_PAGE_BYTES = 65536;
-export const WASM_HEADER_BYTES = 16384; // Reserve 16 KiB header for matrices, expanded SIMD pairs, offsets & scratch
+export const WASM_HEADER_BYTES = 32768; // Reserve 32 KiB header for matrices, expanded SIMD pairs, offsets & per-worker scratch
 
 /**
  * Compute required memory in bytes for a statevector of `numQubits` at `precision`.

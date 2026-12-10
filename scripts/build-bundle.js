@@ -194,7 +194,7 @@ export default QuantumCircuit;
 
   const umdBundle = `/**
  * Quantum Statevector Simulator — Universal UMD Bundle (Browser global / AMD / CommonJS)
- * Zero runtime dependencies. Exposes global \`QuantumCircuit\` cleanly for drop-in QConvert replacement.
+ * Zero runtime dependencies. Exposes global \`QuantumCircuit\` cleanly across browsers, workers, AMD, and CommonJS.
  */
 (function(root, factory) {
   if (typeof define === "function" && define.amd) {

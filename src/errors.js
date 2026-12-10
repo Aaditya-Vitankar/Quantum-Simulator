@@ -1,5 +1,5 @@
 /**
- * Typed error hierarchy for predictable error handling and QConvert compatibility.
+ * Typed error hierarchy for predictable validation, memory, capability, and execution error handling.
  */
 
 export class QuantumSimulatorError extends Error {

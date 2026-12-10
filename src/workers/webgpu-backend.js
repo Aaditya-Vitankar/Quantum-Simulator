@@ -139,6 +139,24 @@ function opToGpuDescriptor(op) {
       m[3 * 8 + 6] = op.mat[6]; m[3 * 8 + 7] = op.mat[7];
       return { type: 2, q0: op.ctrls[0], q1: op.tgt, mat: m };
     }
+    case "diagn":
+      if (op.qubits.length === 1) {
+        return {
+          type: 1,
+          q: op.qubits[0],
+          mat: [op.diag[0], op.diag[1], 0, 0, 0, 0, op.diag[2], op.diag[3]]
+        };
+      }
+      if (op.qubits.length === 2) {
+        const m = new Float32Array(32);
+        // op.diag uses bit 0 = op.qubits[0], bit 1 = op.qubits[1], matching WGSL_2Q i0..i3
+        m[0] = op.diag[0]; m[1] = op.diag[1];
+        m[10] = op.diag[2]; m[11] = op.diag[3];
+        m[20] = op.diag[4]; m[21] = op.diag[5];
+        m[30] = op.diag[6]; m[31] = op.diag[7];
+        return { type: 2, q0: op.qubits[0], q1: op.qubits[1], mat: m };
+      }
+      return null;
     case "matn":
       if (op.qubits.length === 2) {
         return { type: 2, q0: op.qubits[0], q1: op.qubits[1], mat: op.mat };

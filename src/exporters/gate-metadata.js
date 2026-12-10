@@ -1,5 +1,5 @@
 /**
- * Full QConvert / QuantumCircuit (v0.9.252) compatibility metadata (drawingInfo, exportInfo,
+ * Gate drawing and target-framework export metadata (`drawingInfo`, `exportInfo`,
  * numControlQubits, numTargetQubits, description) for all 55 built-in gates.
  * Applied at wrapper construction so core numerical engine files remain untouched.
  */

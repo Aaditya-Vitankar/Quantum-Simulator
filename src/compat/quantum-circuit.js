@@ -1,5 +1,5 @@
 /**
- * QConvert / QuantumCircuit-compatible public API backed by our independent
+ * Public `QuantumCircuit` API backed by our independent
  * adaptive statevector engine (JS TypedArray, WebAssembly, WASM SIMD, Workers, WebGPU).
  */
 
@@ -134,7 +134,7 @@ export class QuantumCircuit {
       maxMemoryBytes: undefined,
       fusion: true,
       fusionThreshold: 10,
-      fusionMaxQubits: 2,
+      fusionMaxQubits: 4,
       parallelThreshold: 16,
       seed: undefined
     };
@@ -142,6 +142,12 @@ export class QuantumCircuit {
     this.init(numQubits);
   }
 
+  /**
+   * Configure persistent simulation engine defaults on this circuit instance.
+   * Defaults: `{ backend: "auto", precision: "float32", maxQubits: 27, fusion: true, fusionThreshold: 10, fusionMaxQubits: 4, parallelThreshold: 16 }`.
+   * @param {object} [opts]
+   * @returns {QuantumCircuit}
+   */
   setEngineOptions(opts = {}) {
     Object.assign(this._engineOptions, opts);
     if ("seed" in opts) {
@@ -1188,7 +1194,8 @@ export class QuantumCircuit {
   }
 
   /**
-   * Synchronous circuit execution (QConvert-compatible).
+   * Synchronous circuit execution (`js`, `wasm`, `wasm-simd`).
+   * For multi-threaded `wasm-threads` or `webgpu`, use `runAsync()`.
    */
   run(initialValues, options = {}) {
     this.lastRunArguments = { initialValues, options };
@@ -1209,11 +1216,10 @@ export class QuantumCircuit {
     const hasCallbacks = Boolean(options.onGate || options.onColumn);
 
     const rawIR = compileCircuitToIR(this, options);
-    const defaultFusionMaxQ = precision === "float32" ? 1 : this._engineOptions.fusionMaxQubits;
     const irOps = optimizeIR(rawIR, this.numQubits, {
       fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
       fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
-      fusionMaxQubits: options.fusionMaxQubits ?? defaultFusionMaxQ,
+      fusionMaxQubits: options.fusionMaxQubits ?? this._engineOptions.fusionMaxQubits,
       preserveCallbacks: hasCallbacks
     });
 
@@ -1274,13 +1280,16 @@ export class QuantumCircuit {
 
     const rawIR = compileCircuitToIR(this, options);
     const caps = detectCapabilities();
-    const mayUseWebGPU = requestedBackend === "webgpu" ||
-      (requestedBackend === "auto" && precision === "float32" && caps.webgpuAvailable && this.numQubits >= 16);
-    const defaultFusionMaxQ = (precision === "float32" && !mayUseWebGPU) ? 1 : this._engineOptions.fusionMaxQubits;
+    const mayUseWebGPU = Boolean(asyncWebGPUExecutorFactory) && (
+      requestedBackend === "webgpu" ||
+      (requestedBackend === "auto" && precision === "float32" && caps.webgpuAvailable && this.numQubits >= 16)
+    );
+    const defaultFusionMaxQ = mayUseWebGPU ? Math.min(2, this._engineOptions.fusionMaxQubits) : this._engineOptions.fusionMaxQubits;
     const irOps = optimizeIR(rawIR, this.numQubits, {
       fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
       fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
       fusionMaxQubits: options.fusionMaxQubits ?? defaultFusionMaxQ,
+      maxDiagQubits: mayUseWebGPU ? 2 : undefined,
       preserveCallbacks: hasCallbacks
     });
 

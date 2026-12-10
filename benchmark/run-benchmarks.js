@@ -6,7 +6,8 @@
  *   Cat C: Multi-qubit gates (CX, CY, CZ, SWAP, CU1/CP, CCX, MCX)
  *   Cat D: Circuits (Bell, GHZ, QFT, Random, Deep Ansatz) & Qubit Scaling
  *   Cat E: Measurement & multishot sampling (probabilities, 1-shot, 1k, 100k shots)
- * Compares against quantastica/quantum-circuit reference and across internal backends.
+ * Compares across internal backends (JS, WASM SIMD, WASM Threads-f64, WASM Threads-f32, Auto)
+ * and an optional external reference comparator when `REF_QC_PATH` is configured.
  */
 
 import os from "node:os";
@@ -21,8 +22,8 @@ import { disposeWorkerPool, createWorkerExecutor } from "../src/workers/worker-r
 const require = createRequire(import.meta.url);
 let RefQuantumCircuit = null;
 try {
-  const refPath = process.env.QCONVERT_PATH
-    ? path.resolve(process.env.QCONVERT_PATH)
+  const refPath = process.env.REF_QC_PATH
+    ? path.resolve(process.env.REF_QC_PATH)
     : require.resolve("quantum-circuit");
   if (fs.existsSync(refPath)) RefQuantumCircuit = require(refPath);
 } catch {
@@ -133,7 +134,7 @@ async function runBenchmarks() {
   console.log(`CPU: ${cpus[0]?.model || "unknown"} (${cpus.length} logical cores)`);
   console.log(`RAM: ${(os.totalmem() / (1024 ** 3)).toFixed(2)} GiB`);
   console.log(`Capabilities: WASM=${caps.hasWasm}, SIMD=${caps.hasWasmSimd}, Threads=${caps.hasMultithreading}`);
-  console.log(`Reference comparators: QConvert (quantastica/quantum-circuit=${!!RefQuantumCircuit}); Qiskit/Aer Python N/A on host\n`);
+  console.log(`Reference comparator: ${RefQuantumCircuit ? "enabled" : "disabled (set REF_QC_PATH to enable)"}\n`);
 
   // Warm up WASM and worker pool (timed separately from circuit execution)
   const tWasmStart = performance.now();
@@ -189,7 +190,7 @@ async function runBenchmarks() {
     console.log(`  ${spec.name.padEnd(4)} n=18: JS=${sJs.median.toFixed(2)}ms | SIMD=${sSimd.median.toFixed(2)}ms | Threads=${sThr.median.toFixed(2)}ms`);
   }
 
-  // Cat D: Circuits & Comparative Scaling (vs QConvert & Backends)
+  // Cat D: Circuits & Comparative Scaling (Across Internal Backends & Reference)
   console.log("\n--- Category D: Comparative Circuits & Qubit Scaling ---");
   const scenarios = [
     { name: "GHZ", fn: (QC, n) => buildGHZ(QC, n), qubits: [10, 14, 18, 20, 22] },
@@ -233,7 +234,7 @@ async function runBenchmarks() {
       const jsText = sJs ? `${sJs.median.toFixed(2)}ms` : "skip";
       console.log(
         `    n=${String(n).padStart(2)} (g=${gates}, d=${depth}, ${memMiB}MiB): ` +
-        `QConvert=${refStr} | JS=${jsText} | SIMD=${sSimd.median.toFixed(2)}ms | Threads-f64=${sThr.median.toFixed(2)}ms | Threads-f32=${sF32.median.toFixed(2)}ms | Auto(${c.stats.backend})=${sAuto.median.toFixed(2)}ms${accStr}`
+        `Ref=${refStr} | JS=${jsText} | SIMD=${sSimd.median.toFixed(2)}ms | Threads-f64=${sThr.median.toFixed(2)}ms | Threads-f32=${sF32.median.toFixed(2)}ms | Auto(${c.stats.backend})=${sAuto.median.toFixed(2)}ms${accStr}`
       );
     }
   }
@@ -253,7 +254,7 @@ async function runBenchmarks() {
       const cr = buildDeepAnsatz(RefQuantumCircuit, n, 4);
       cr.run();
       const sRef1k = measureSync(() => cr.measureAllMultishot(1000), 1, 3);
-      refSampleStr = ` | QConvert-1k=${sRef1k.median.toFixed(2)}ms`;
+      refSampleStr = ` | Ref-1k=${sRef1k.median.toFixed(2)}ms`;
     }
 
     console.log(

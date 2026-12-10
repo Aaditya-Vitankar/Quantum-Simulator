@@ -1,5 +1,5 @@
 /**
- * Framework & language code exporters compatible with QConvert / QuantumCircuit (v0.9.252).
+ * Framework & language code exporters for `QuantumCircuit`.
  * Pure zero-dependency ES module; never invokes external eval() or mutates gate metadata.
  */
 
@@ -139,7 +139,7 @@ function expandEquivalentParams(gate, equivalent, handler) {
 }
 
 /**
- * OpenQASM 2.0 exporter matching QConvert / QuantumCircuit.exportToQASM.
+ * OpenQASM 2.0 exporter (`exportToQASM`).
  */
 export function exportToQASM(circuit, options = {}, exportAsGateName, circuitReplacement, insideSubmodule) {
   const comment = options.comment;
@@ -306,7 +306,7 @@ export function exportToQASM(circuit, options = {}, exportAsGateName, circuitRep
 }
 
 /**
- * Rigetti Quil exporter matching QConvert / QuantumCircuit.exportToQuil.
+ * Rigetti Quil exporter (`exportToQuil`).
  */
 export function exportToQuil(circuit, options = {}, exportAsGateName) {
   const comment = options.comment;

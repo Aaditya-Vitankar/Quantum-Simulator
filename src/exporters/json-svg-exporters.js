@@ -1,5 +1,5 @@
 /**
- * JSON, Generator, Quirk, IonQ, Qobj, and SVG exporters matching QConvert / QuantumCircuit (v0.9.252).
+ * JSON, Generator, Quirk, IonQ, Qobj, and SVG exporters for `QuantumCircuit`.
  * Zero external runtime dependencies and strict-mode safe.
  */
 

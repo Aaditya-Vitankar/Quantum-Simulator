@@ -1,6 +1,6 @@
 /**
  * Public entry point for the Quantum Statevector Simulator.
- * Exposes QConvert / QuantumCircuit-compatible default & named exports,
+ * Exposes the `QuantumCircuit` API default & named exports,
  * plus capability probe, error classes, and hardware backend warmup helpers.
  */
 

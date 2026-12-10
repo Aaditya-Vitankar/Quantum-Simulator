@@ -160,19 +160,15 @@ export class WasmExecutor {
   }
 
   /**
-   * Execute a single compiled operation on StateBuffer using WASM exports (or JS fallback for ops not in WASM f32).
+   * Execute a single compiled operation on StateBuffer using WASM exports (or JS fallback).
+   * Supports both float64 and float32 uniformly through identical dispatch logic.
    * @param {object} op
    * @param {import("../memory/state-buffer.js").StateBuffer} stateBuffer
    */
   applyOp(op, stateBuffer) {
     const n = stateBuffer.numQubits;
-    const precision = stateBuffer.precision;
+    const isF64 = stateBuffer.precision === "float64";
     const view = stateBuffer.refreshView();
-
-    // Note: scalar/f32 variants fall back cleanly to JS kernels for ops without specialized WASM exports
-    if (precision !== "float64") {
-      return this._applyF32Op(op, stateBuffer, view);
-    }
 
     if (!this.ensureInstance(stateBuffer.wasmMemory)) {
       return applyOpOnViewJS(op, view, n);
@@ -184,83 +180,141 @@ export class WasmExecutor {
     const qtrN = n >= 2 ? (1 << (n - 2)) : 0;
 
     switch (op.kind) {
-      case "x": ex.apply_x_f64(dataPtr, op.q, 0, halfN); return;
-      case "z": ex.apply_z_f64(dataPtr, op.q, 0, halfN); return;
-      case "h": ex.apply_h_f64(dataPtr, op.q, 0, halfN); return;
-      case "s": ex.apply_phase_f64(dataPtr, op.q, 0, 1, 0, halfN); return;
-      case "sdg": ex.apply_phase_f64(dataPtr, op.q, 0, -1, 0, halfN); return;
-      case "phase1q": ex.apply_phase_f64(dataPtr, op.q, op.cosL, op.sinL, 0, halfN); return;
-      case "y":
-        if (ex.apply_y_f64) { ex.apply_y_f64(dataPtr, op.q, 0, halfN); return; }
+      case "x": {
+        const fn = isF64 ? ex.apply_x_f64 : ex.apply_x_f32;
+        if (fn) { fn(dataPtr, op.q, 0, halfN); return; }
         break;
-      case "rx":
-        if (ex.apply_rx_f64) { ex.apply_rx_f64(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+      }
+      case "y": {
+        const fn = isF64 ? ex.apply_y_f64 : ex.apply_y_f32;
+        if (fn) { fn(dataPtr, op.q, 0, halfN); return; }
         break;
-      case "ry":
-        if (ex.apply_ry_f64) { ex.apply_ry_f64(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+      }
+      case "z": {
+        const fn = isF64 ? ex.apply_z_f64 : ex.apply_z_f32;
+        if (fn) { fn(dataPtr, op.q, 0, halfN); return; }
         break;
-      case "rz":
-        if (ex.apply_rz_f64) { ex.apply_rz_f64(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+      }
+      case "h": {
+        const fn = isF64 ? ex.apply_h_f64 : ex.apply_h_f32;
+        if (fn) { fn(dataPtr, op.q, 0, halfN); return; }
         break;
-      case "u2x2":
-        this.hdrF64.set(op.mat, 0);
-        ex.apply_u2x2_f64(dataPtr, op.q, 0, halfN);
-        return;
-      case "cx":
-        ex.apply_cx_f64(dataPtr, op.ctrl, op.tgt, 0, qtrN);
-        return;
-      case "cp":
-        ex.apply_cp_f64(dataPtr, op.q0, op.q1, op.cosL, op.sinL, 0, qtrN);
-        return;
-      case "cz":
-        if (ex.apply_cz_f64) { ex.apply_cz_f64(dataPtr, op.q0, op.q1, 0, qtrN); return; }
+      }
+      case "s":
+      case "sdg":
+      case "phase1q": {
+        const fn = isF64 ? ex.apply_phase_f64 : ex.apply_phase_f32;
+        if (fn) {
+          const cosL = op.kind === "phase1q" ? op.cosL : 0;
+          const sinL = op.kind === "phase1q" ? op.sinL : (op.kind === "s" ? 1 : -1);
+          fn(dataPtr, op.q, cosL, sinL, 0, halfN);
+          return;
+        }
         break;
-      case "swap":
-        if (ex.apply_swap_f64) { ex.apply_swap_f64(dataPtr, op.q0, op.q1, 0, qtrN); return; }
+      }
+      case "rx": {
+        const fn = isF64 ? ex.apply_rx_f64 : ex.apply_rx_f32;
+        if (fn) { fn(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
         break;
-      case "ccx":
-        if (ex.apply_mcx_f64 && n >= 3) {
+      }
+      case "ry": {
+        const fn = isF64 ? ex.apply_ry_f64 : ex.apply_ry_f32;
+        if (fn) { fn(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+        break;
+      }
+      case "rz": {
+        const fn = isF64 ? ex.apply_rz_f64 : ex.apply_rz_f32;
+        if (fn) { fn(dataPtr, op.q, op.c, op.s, 0, halfN); return; }
+        break;
+      }
+      case "u2x2": {
+        const fn = isF64 ? ex.apply_u2x2_f64 : ex.apply_u2x2_f32;
+        if (fn) { this.hdrF64.set(op.mat, 0); fn(dataPtr, op.q, 0, halfN); return; }
+        break;
+      }
+      case "cx": {
+        const fn = isF64 ? ex.apply_cx_f64 : ex.apply_cx_f32;
+        if (fn) { fn(dataPtr, op.ctrl, op.tgt, 0, qtrN); return; }
+        break;
+      }
+      case "cp": {
+        const fn = isF64 ? ex.apply_cp_f64 : ex.apply_cp_f32;
+        if (fn) { fn(dataPtr, op.q0, op.q1, op.cosL, op.sinL, 0, qtrN); return; }
+        break;
+      }
+      case "cz": {
+        const fn = isF64 ? ex.apply_cz_f64 : ex.apply_cz_f32;
+        if (fn) { fn(dataPtr, op.q0, op.q1, 0, qtrN); return; }
+        break;
+      }
+      case "swap": {
+        const fn = isF64 ? ex.apply_swap_f64 : ex.apply_swap_f32;
+        if (fn) { fn(dataPtr, op.q0, op.q1, 0, qtrN); return; }
+        break;
+      }
+      case "ccx": {
+        const fn = isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32;
+        if (fn && n >= 3) {
           this._writeSorted([op.c0, op.c1, op.tgt]);
-          ex.apply_mcx_f64(dataPtr, 3, (1 << op.c0) | (1 << op.c1), 1 << op.tgt, 0, 1 << (n - 3));
+          fn(dataPtr, 3, (1 << op.c0) | (1 << op.c1), 1 << op.tgt, 0, 1 << (n - 3));
           return;
         }
         break;
-      case "mcx":
-        if (ex.apply_mcx_f64 && op.allQubits.length <= 16) {
+      }
+      case "cswap": {
+        const fn = isF64 ? ex.apply_cswap_f64 : ex.apply_cswap_f32;
+        if (fn && n >= 3) {
+          this._writeSorted([op.ctrl, op.q0, op.q1]);
+          fn(dataPtr, 1 << op.q0, 1 << op.q1, 1 << op.ctrl, 0, 1 << (n - 3));
+          return;
+        }
+        break;
+      }
+      case "mcx": {
+        const fn = isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32;
+        if (fn && op.allQubits.length <= 16) {
           this._writeSorted(op.allQubits);
-          ex.apply_mcx_f64(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
+          fn(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
           return;
         }
         break;
-      case "cu2x2":
-        if (ex.apply_controlled_u2x2_f64 && op.allQubits.length <= 16) {
+      }
+      case "cu2x2": {
+        const fn = isF64 ? ex.apply_controlled_u2x2_f64 : ex.apply_controlled_u2x2_f32;
+        if (fn && op.allQubits.length <= 16) {
           this.hdrF64.set(op.mat, 0);
           this._writeSorted(op.allQubits);
-          ex.apply_controlled_u2x2_f64(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
+          fn(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
           return;
         }
         break;
-      case "diagn":
-        if (ex.apply_diag_n_f64 && op.qubits.length <= 5) {
+      }
+      case "diagn": {
+        const fn = isF64 ? ex.apply_diag_n_f64 : ex.apply_diag_n_f32;
+        if (fn && op.qubits.length <= 5) {
           this.hdrF64.set(op.diag, 0);
           this._writeSortedAndOffsets(op.qubits);
-          ex.apply_diag_n_f64(dataPtr, op.qubits.length, 0, 1 << (n - op.qubits.length));
+          fn(dataPtr, op.qubits.length, 0, 1 << (n - op.qubits.length));
           return;
         }
         break;
-      case "matn":
-        if (op.qubits.length === 2 && ex.apply_mat_2q_f64) {
+      }
+      case "matn": {
+        const fn2 = isF64 ? ex.apply_mat_2q_f64 : ex.apply_mat_2q_f32;
+        if (op.qubits.length === 2 && fn2) {
           this.hdrF64.set(op.mat, 0);
-          ex.apply_mat_2q_f64(dataPtr, op.qubits[0], op.qubits[1], 0, qtrN);
+          fn2(dataPtr, op.qubits[0], op.qubits[1], 0, qtrN);
           return;
         }
-        if (ex.apply_mat_n_f64 && op.qubits.length <= 4) {
+        const fnN = isF64 ? ex.apply_mat_n_f64 : ex.apply_mat_n_f32;
+        if (fnN && op.qubits.length <= 4) {
           this.hdrF64.set(op.mat, 0);
           this._writeSortedAndOffsets(op.qubits);
-          ex.apply_mat_n_f64(dataPtr, op.qubits.length, HDR_SCRATCH_BYTES, 0, 1 << (n - op.qubits.length));
+          fnN(dataPtr, op.qubits.length, HDR_SCRATCH_BYTES, 0, 1 << (n - op.qubits.length));
           return;
         }
         break;
+      }
       default:
         break;
     }
@@ -269,49 +323,18 @@ export class WasmExecutor {
     applyOpOnViewJS(op, view, n);
   }
 
-  _applyF32Op(op, stateBuffer, view) {
-    if (this.ensureInstance(stateBuffer.wasmMemory)) {
-      this._syncHeaderViews(stateBuffer.wasmMemory);
-      const ex = this.instance.exports;
-      const dataPtr = WASM_HEADER_BYTES;
-      const n = stateBuffer.numQubits;
-      const halfN = 1 << (n - 1);
-      const qtrN = n >= 2 ? (1 << (n - 2)) : 0;
-      if (op.kind === "h" && ex.apply_h_f32) {
-        ex.apply_h_f32(dataPtr, op.q, 0, halfN);
-        return;
-      }
-      if (op.kind === "u2x2" && ex.apply_u2x2_f32) {
-        this.hdrF64.set(op.mat, 0);
-        ex.apply_u2x2_f32(dataPtr, op.q, 0, halfN);
-        return;
-      }
-      if (op.kind === "cx" && ex.apply_cx_f32) {
-        ex.apply_cx_f32(dataPtr, op.ctrl, op.tgt, 0, qtrN);
-        return;
-      }
-      if (op.kind === "cz" && ex.apply_cz_f32) {
-        ex.apply_cz_f32(dataPtr, op.q0, op.q1, 0, qtrN);
-        return;
-      }
-      if (op.kind === "cp" && ex.apply_cp_f32) {
-        ex.apply_cp_f32(dataPtr, op.q0, op.q1, op.cosL, op.sinL, 0, qtrN);
-        return;
-      }
-    }
-    applyOpOnViewJS(op, view, stateBuffer.numQubits);
-  }
-
   /**
    * Compute marginal probability P(q == 1) using WASM SIMD if available.
    */
   qubitProb1(stateBuffer, q) {
     const n = stateBuffer.numQubits;
+    const isF64 = stateBuffer.precision === "float64";
     const view = stateBuffer.refreshView();
-    if (stateBuffer.precision === "float64" && this.ensureInstance(stateBuffer.wasmMemory)) {
+    if (this.ensureInstance(stateBuffer.wasmMemory)) {
       const ex = this.instance.exports;
-      if (ex.qubit_prob1_f64) {
-        return ex.qubit_prob1_f64(WASM_HEADER_BYTES, q, 0, 1 << (n - 1));
+      const fn = isF64 ? ex.qubit_prob1_f64 : ex.qubit_prob1_f32;
+      if (fn) {
+        return fn(WASM_HEADER_BYTES, q, 0, 1 << (n - 1));
       }
     }
     const N = 1 << n;
@@ -335,12 +358,14 @@ export class WasmExecutor {
    */
   norm(stateBuffer) {
     const n = stateBuffer.numQubits;
+    const isF64 = stateBuffer.precision === "float64";
     const view = stateBuffer.refreshView();
     const N = 1 << n;
-    if (stateBuffer.precision === "float64" && this.ensureInstance(stateBuffer.wasmMemory)) {
+    if (this.ensureInstance(stateBuffer.wasmMemory)) {
       const ex = this.instance.exports;
-      if (ex.sum_prob_range_f64) {
-        return ex.sum_prob_range_f64(WASM_HEADER_BYTES, 0, N);
+      const fn = isF64 ? ex.sum_prob_range_f64 : ex.sum_prob_range_f32;
+      if (fn) {
+        return fn(WASM_HEADER_BYTES, 0, N);
       }
     }
     let acc = 0;

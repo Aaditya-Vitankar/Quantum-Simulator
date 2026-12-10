@@ -13,21 +13,16 @@ import { CapabilityError, ExecutionTimeoutError } from "../errors.js";
 
 const HDR_PREEXP_FLAG_BYTE = 13824;
 
-const PARALLEL_F64_KINDS = new Set([
+const PARALLEL_KINDS = new Set([
   "x", "y", "z", "s", "sdg", "phase1q", "h", "rx", "ry", "rz", "u2x2",
-  "cx", "cz", "cp", "swap", "ccx", "mcx", "cu2x2", "diagn", "matn"
+  "cx", "cz", "cp", "swap", "ccx", "cswap", "mcx", "cu2x2", "diagn", "matn"
 ]);
 
-const PARALLEL_F32_KINDS = new Set(["h", "u2x2", "cx", "cz", "cp"]);
-
-function canRunInWasmWorker(op, numQubits, precision) {
+function canRunInWasmWorker(op, numQubits, _precision) {
   if (op.kind === "nop" || op.kind === "barrier") return true;
-  if (precision === "float32") {
-    return PARALLEL_F32_KINDS.has(op.kind);
-  }
-  if (!PARALLEL_F64_KINDS.has(op.kind)) return false;
+  if (!PARALLEL_KINDS.has(op.kind)) return false;
   if ((op.kind === "mcx" || op.kind === "cu2x2") && op.allQubits.length > 16) return false;
-  if (op.kind === "ccx" && numQubits < 3) return false;
+  if ((op.kind === "ccx" || op.kind === "cswap") && numQubits < 3) return false;
   if (op.kind === "diagn" && op.qubits.length > 5) return false;
   if (op.kind === "matn" && op.qubits.length > 4) return false;
   return true;
@@ -115,6 +110,7 @@ function getFullK(op, n) {
     case "cx": case "cz": case "cp": case "swap":
       return 1 << (n - 2);
     case "ccx":
+    case "cswap":
       return 1 << (n - 3);
     case "mcx":
     case "cu2x2":
@@ -127,13 +123,17 @@ function getFullK(op, n) {
   }
 }
 
-function prepareHeader(op, ex) {
+function prepareHeader(op, ex, precision) {
+  const expandFn = precision === "float64" ? ex.expand_mat_f64 : ex.expand_mat_f32;
   switch (op.kind) {
     case "u2x2":
       hdrF64.set(op.mat, 0);
       break;
     case "ccx":
       writeSorted([op.c0, op.c1, op.tgt]);
+      break;
+    case "cswap":
+      writeSorted([op.ctrl, op.q0, op.q1]);
       break;
     case "mcx":
       writeSorted(op.allQubits);
@@ -145,15 +145,15 @@ function prepareHeader(op, ex) {
     case "diagn":
       hdrF64.set(op.diag, 0);
       writeSortedAndOffsets(op.qubits);
-      if (ex.expand_mat_f64) ex.expand_mat_f64(1 << op.qubits.length);
+      if (expandFn) expandFn(1 << op.qubits.length);
       break;
     case "matn":
       hdrF64.set(op.mat, 0);
       if (op.qubits.length === 2) {
-        if (ex.expand_mat_f64) ex.expand_mat_f64(16);
+        if (expandFn) expandFn(16);
       } else {
         writeSortedAndOffsets(op.qubits);
-        if (ex.expand_mat_f64) ex.expand_mat_f64(1 << (op.qubits.length * 2));
+        if (expandFn) expandFn(1 << (op.qubits.length * 2));
       }
       break;
   }
@@ -179,43 +179,35 @@ function computeRange(op, fullK, id, totalW) {
 
 function execSlice(op, ex, precision, startK, endK) {
   if (startK >= endK) return;
-  if (precision === "float32") {
-    switch (op.kind) {
-      case "h": ex.apply_h_f32(DATA_PTR, op.q, startK, endK); return;
-      case "u2x2": ex.apply_u2x2_f32(DATA_PTR, op.q, startK, endK); return;
-      case "cx": ex.apply_cx_f32(DATA_PTR, op.ctrl, op.tgt, startK, endK); return;
-      case "cz": ex.apply_cz_f32(DATA_PTR, op.q0, op.q1, startK, endK); return;
-      case "cp": ex.apply_cp_f32(DATA_PTR, op.q0, op.q1, op.cosL, op.sinL, startK, endK); return;
-    }
-    return;
-  }
+  const isF64 = precision === "float64";
 
   switch (op.kind) {
-    case "x": ex.apply_x_f64(DATA_PTR, op.q, startK, endK); return;
-    case "y": ex.apply_y_f64(DATA_PTR, op.q, startK, endK); return;
-    case "z": ex.apply_z_f64(DATA_PTR, op.q, startK, endK); return;
-    case "s": ex.apply_phase_f64(DATA_PTR, op.q, 0, 1, startK, endK); return;
-    case "sdg": ex.apply_phase_f64(DATA_PTR, op.q, 0, -1, startK, endK); return;
-    case "phase1q": ex.apply_phase_f64(DATA_PTR, op.q, op.cosL, op.sinL, startK, endK); return;
-    case "h": ex.apply_h_f64(DATA_PTR, op.q, startK, endK); return;
-    case "rx": ex.apply_rx_f64(DATA_PTR, op.q, op.c, op.s, startK, endK); return;
-    case "ry": ex.apply_ry_f64(DATA_PTR, op.q, op.c, op.s, startK, endK); return;
-    case "rz": ex.apply_rz_f64(DATA_PTR, op.q, op.c, op.s, startK, endK); return;
-    case "u2x2": ex.apply_u2x2_f64(DATA_PTR, op.q, startK, endK); return;
-    case "cx": ex.apply_cx_f64(DATA_PTR, op.ctrl, op.tgt, startK, endK); return;
-    case "cz": ex.apply_cz_f64(DATA_PTR, op.q0, op.q1, startK, endK); return;
-    case "cp": ex.apply_cp_f64(DATA_PTR, op.q0, op.q1, op.cosL, op.sinL, startK, endK); return;
-    case "swap": ex.apply_swap_f64(DATA_PTR, op.q0, op.q1, startK, endK); return;
-    case "ccx": ex.apply_mcx_f64(DATA_PTR, 3, (1 << op.c0) | (1 << op.c1), 1 << op.tgt, startK, endK); return;
-    case "mcx": ex.apply_mcx_f64(DATA_PTR, op.allQubits.length, op.onesMask, 1 << op.tgt, startK, endK); return;
-    case "cu2x2": ex.apply_controlled_u2x2_f64(DATA_PTR, op.allQubits.length, op.onesMask, 1 << op.tgt, startK, endK); return;
-    case "diagn": ex.apply_diag_n_f64(DATA_PTR, op.qubits.length, startK, endK); return;
+    case "x": (isF64 ? ex.apply_x_f64 : ex.apply_x_f32)(DATA_PTR, op.q, startK, endK); return;
+    case "y": (isF64 ? ex.apply_y_f64 : ex.apply_y_f32)(DATA_PTR, op.q, startK, endK); return;
+    case "z": (isF64 ? ex.apply_z_f64 : ex.apply_z_f32)(DATA_PTR, op.q, startK, endK); return;
+    case "s": (isF64 ? ex.apply_phase_f64 : ex.apply_phase_f32)(DATA_PTR, op.q, 0, 1, startK, endK); return;
+    case "sdg": (isF64 ? ex.apply_phase_f64 : ex.apply_phase_f32)(DATA_PTR, op.q, 0, -1, startK, endK); return;
+    case "phase1q": (isF64 ? ex.apply_phase_f64 : ex.apply_phase_f32)(DATA_PTR, op.q, op.cosL, op.sinL, startK, endK); return;
+    case "h": (isF64 ? ex.apply_h_f64 : ex.apply_h_f32)(DATA_PTR, op.q, startK, endK); return;
+    case "rx": (isF64 ? ex.apply_rx_f64 : ex.apply_rx_f32)(DATA_PTR, op.q, op.c, op.s, startK, endK); return;
+    case "ry": (isF64 ? ex.apply_ry_f64 : ex.apply_ry_f32)(DATA_PTR, op.q, op.c, op.s, startK, endK); return;
+    case "rz": (isF64 ? ex.apply_rz_f64 : ex.apply_rz_f32)(DATA_PTR, op.q, op.c, op.s, startK, endK); return;
+    case "u2x2": (isF64 ? ex.apply_u2x2_f64 : ex.apply_u2x2_f32)(DATA_PTR, op.q, startK, endK); return;
+    case "cx": (isF64 ? ex.apply_cx_f64 : ex.apply_cx_f32)(DATA_PTR, op.ctrl, op.tgt, startK, endK); return;
+    case "cz": (isF64 ? ex.apply_cz_f64 : ex.apply_cz_f32)(DATA_PTR, op.q0, op.q1, startK, endK); return;
+    case "cp": (isF64 ? ex.apply_cp_f64 : ex.apply_cp_f32)(DATA_PTR, op.q0, op.q1, op.cosL, op.sinL, startK, endK); return;
+    case "swap": (isF64 ? ex.apply_swap_f64 : ex.apply_swap_f32)(DATA_PTR, op.q0, op.q1, startK, endK); return;
+    case "ccx": (isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32)(DATA_PTR, 3, (1 << op.c0) | (1 << op.c1), 1 << op.tgt, startK, endK); return;
+    case "cswap": (isF64 ? ex.apply_cswap_f64 : ex.apply_cswap_f32)(DATA_PTR, 1 << op.q0, 1 << op.q1, 1 << op.ctrl, startK, endK); return;
+    case "mcx": (isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32)(DATA_PTR, op.allQubits.length, op.onesMask, 1 << op.tgt, startK, endK); return;
+    case "cu2x2": (isF64 ? ex.apply_controlled_u2x2_f64 : ex.apply_controlled_u2x2_f32)(DATA_PTR, op.allQubits.length, op.onesMask, 1 << op.tgt, startK, endK); return;
+    case "diagn": (isF64 ? ex.apply_diag_n_f64 : ex.apply_diag_n_f32)(DATA_PTR, op.qubits.length, startK, endK); return;
     case "matn":
       if (op.qubits.length === 2) {
-        ex.apply_mat_2q_f64(DATA_PTR, op.qubits[0], op.qubits[1], startK, endK);
+        (isF64 ? ex.apply_mat_2q_f64 : ex.apply_mat_2q_f32)(DATA_PTR, op.qubits[0], op.qubits[1], startK, endK);
       } else {
         const scratchPtr = HDR_THREAD_SCRATCH_BYTES + workerId * 512;
-        ex.apply_mat_n_f64(DATA_PTR, op.qubits.length, scratchPtr, startK, endK);
+        (isF64 ? ex.apply_mat_n_f64 : ex.apply_mat_n_f32)(DATA_PTR, op.qubits.length, scratchPtr, startK, endK);
       }
       return;
   }
@@ -253,7 +245,7 @@ function handleMessage(msg) {
         const stepVal = i + 1;
 
         if (workerId === 0) {
-          prepareHeader(op, ex);
+          prepareHeader(op, ex, precision);
           Atomics.store(syncI32, 1, stepVal);
           Atomics.notify(syncI32, 1);
         } else {

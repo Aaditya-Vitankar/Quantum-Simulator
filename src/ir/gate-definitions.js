@@ -1,5 +1,5 @@
 /**
- * Built-in QuantumCircuit / QConvert gate definitions (55 gates & instructions),
+ * Built-in `QuantumCircuit` gate definitions (55 gates & instructions),
  * fast analytical matrix evaluators, and multi-language alias tables.
  */
 

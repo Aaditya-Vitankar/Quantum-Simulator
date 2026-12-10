@@ -94,11 +94,13 @@ src/
 ### Circuit Optimization & Intelligent Gate Fusion
 1. **Dead-Op & Algebraic Simplification:**
    - Remove `id` and redundant `barrier` nodes (preserving barriers when `preserveCallbacks` / classical boundaries require).
-   - Merge consecutive 1-qubit gates on the same qubit into a single 2×2 unitary (or `rz`+`rz` angle addition, `x`+`x` cancellation, `h`+`h` cancellation).
-2. **Diagonal Gate Fusion:**
-   - Combine adjacent commuting diagonal gates (`rz`, `u1`, `s`, `t`, `z`, `cu1`, `cz`, `zz`, `crz`, etc.) acting on `<= maxFusedQubits` into a single diagonal operation (accelerating QFT and QAOA/Ising workloads).
-3. **Cost-Based N-Qubit Fusion:**
-   - Enabled above `fusionThreshold` (`10` default; `maxFusedQubits = 2..4` in `float64`, `1` on CPU `float32`) using a dynamic-programming cost model balancing memory bandwidth against `2^{2k}` compute cost.
+   - Merge consecutive 1-qubit gates on the same qubit into a single 2×2 unitary (and cancel adjacent self-inverses).
+2. **Topological Commuting Gate Packing:**
+   - Reorders commuting gates acting on disjoint qubit sets into contiguous local clusters (`<= maxFusedQubits`) while strictly preserving causal DAG dependencies across qubits, unlocking multi-qubit fusion even when gates interleave across many wires.
+3. **Diagonal Gate Fusion:**
+   - Combine adjacent commuting diagonal gates (`rz`, `u1`, `s`, `t`, `z`, `cu1`, `cz`, `zz`, `crz`, etc.) acting on `<= maxDiagQubits` into a single diagonal operation (accelerating QFT and QAOA/Ising workloads).
+4. **Cost-Based N-Qubit Fusion (`float32` & `float64`):**
+   - Enabled above `fusionThreshold` (`10` default; `maxFusedQubits = 4` default on CPU WASM/JS, capped to `2` on WebGPU) using a bounded dynamic-programming cost model balancing memory bandwidth against `2^{2k}` compute cost. Both `float32` (`f32x4` paired 2-block SIMD) and `float64` (`f64x2` SIMD) execute fused `2Q`/`3Q`/`4Q` unitary and diagonal kernels natively across worker threads.
 
 ---
 

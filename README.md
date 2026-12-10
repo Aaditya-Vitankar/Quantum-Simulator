@@ -86,7 +86,7 @@ console.log(qc.stateAsString(true));
 
 - **[Complete User & API Manual](docs/MANUAL.md)** — Step-by-step tutorials, full `QuantumCircuit` property/method request & response reference (verified outputs), all 55 built-in gates, 6 importers, 18+ exporters (OpenQASM 2.0, Quil, Qobj, IonQ, Quirk, Qiskit, CUDA-Q, QuEST, PyQuil, AQASM/PyAQASM, Cirq, TFQ, Q#, Braket, SVG), backend selection, memory sizing, numerical/security guarantees, and error catalog.
 - **[Technical Architecture](docs/ARCHITECTURE.md)** — Internal IR, memory layout, WASM SIMD/worker kernels, exporter layer, optimizer, and bundle targets.
-- **[Benchmark & Scaling Report](docs/BENCHMARKS.md)** — 1–20 qubit sweep vs Qiskit Aer & Qiskit `Statevector`, plus internal `JS` / `WASM-SIMD` / `WASM-Threads` scaling benchmarks.
+- **[Benchmark & Scaling Report](docs/BENCHMARKS.md)** — 1–27 qubit × 1–1000 depth sweep vs Qiskit Aer & Qiskit `Statevector`, plus internal `JS` / `WASM-SIMD` / `WASM-Threads` scaling benchmarks.
 
 ---
 

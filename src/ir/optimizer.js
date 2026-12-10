@@ -4,8 +4,9 @@
  * Optimizations preserve exact quantum circuit semantics and global phase:
  *   1. Dead-op removal (`nop`, `barrier` in pure unitary regions)
  *   2. Consecutive 1-qubit gate merging & exact identity cancellation
- *   3. Commuting diagonal gate fusion (`z`, `s`, `sdg`, `phase1q`, `rz`, `cz`, `cp`, `zz`, `diagn`)
- *   4. Cost-based multi-qubit unitary fusion using dynamic programming when `numQubits >= fusionThreshold`
+ *   3. Topological commuting-gate packing (`packCommutingOps`, up to `fusionMaxQubits = 4`)
+ *   4. Diagonal gate fusion (`z`, `s`, `sdg`, `phase1q`, `rz`, `cz`, `cp`, `zz`, `diagn`)
+ *   5. Cost-based multi-qubit unitary fusion (`matn`, 2..4 qubits) using dynamic programming when `numQubits >= fusionThreshold`
  */
 
 import { applyOpOnViewJS } from "../kernels/wasm-backend.js";
@@ -364,14 +365,73 @@ function fuseDiagonalRuns(ops, maxDiagQubits = 3) {
 }
 
 /**
+ * Pass 2b: Topological commuting-gate packer.
+ * Reorders commuting unitary gates into contiguous <= `maxPackQubits`-qubit clusters
+ * without ever violating causal DAG dependencies, enabling multi-qubit fusion on
+ * circuits whose gates interleave across many qubits (e.g., random / QFT / ansatz).
+ */
+function packCommutingOps(ops, numQubits, maxPackQubits) {
+  if (ops.length < 3 || maxPackQubits < 2) return ops;
+
+  const buckets = [];
+  const lastCluster = new Int32Array(numQubits).fill(-1);
+
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    const qList = op.qubits;
+    if (!qList || qList.length === 0 || qList.length > maxPackQubits || op.condition) {
+      const idx = buckets.length;
+      buckets.push({ ops: [op], qSet: new Set(qList || []), sealed: true });
+      if (qList) {
+        for (let t = 0; t < qList.length; t++) lastCluster[qList[t]] = idx;
+      }
+      continue;
+    }
+
+    let maxIdx = -1;
+    for (let t = 0; t < qList.length; t++) {
+      const c = lastCluster[qList[t]];
+      if (c > maxIdx) maxIdx = c;
+    }
+
+    if (maxIdx >= 0 && !buckets[maxIdx].sealed) {
+      const target = buckets[maxIdx];
+      let newQCount = target.qSet.size;
+      for (let t = 0; t < qList.length; t++) {
+        if (!target.qSet.has(qList[t])) newQCount++;
+      }
+      if (newQCount <= maxPackQubits) {
+        target.ops.push(op);
+        for (let t = 0; t < qList.length; t++) {
+          target.qSet.add(qList[t]);
+          lastCluster[qList[t]] = maxIdx;
+        }
+        continue;
+      }
+    }
+
+    const idx = buckets.length;
+    buckets.push({ ops: [op], qSet: new Set(qList), sealed: false });
+    for (let t = 0; t < qList.length; t++) lastCluster[qList[t]] = idx;
+  }
+
+  const out = [];
+  for (let b = 0; b < buckets.length; b++) {
+    const list = buckets[b].ops;
+    for (let k = 0; k < list.length; k++) out.push(list[k]);
+  }
+  return out;
+}
+
+/**
  * Pass 3: Qiskit Aer-style Cost-Based DP Fusion over unitary runs.
  * Calibrated for browser WASM SIMD + memory-bandwidth cost model:
  *   - Sparse controlled phase (`cp`, `cz`) touches 25% of statevector -> low cost 0.30
  *   - `cx` / `swap` touches 50% with zero FLOPs -> cost 0.55
  *   - Full 1Q unitary (`h`, `rx`, `ry`, `rz`, `u2x2`) touches 100% -> cost 1.00
- *   - Register-only fused 2Q (`apply_mat_2q_f64`) -> cost 1.25 (wins whenever >=2 full/CX ops fuse!)
+ *   - Register-only fused 2Q (`apply_mat_2q`) -> cost 1.25 (wins whenever >=2 full/CX ops fuse!)
  */
-function costBasedFusion(ops, maxFusedQubits = 2, costFactor = 1.8) {
+function costBasedFusion(ops, maxFusedQubits = 4, costFactor = 1.8) {
   if (ops.length < 2) return ops;
 
   const estimateOpCost = (op) => {
@@ -383,12 +443,7 @@ function costBasedFusion(ops, maxFusedQubits = 2, costFactor = 1.8) {
     return costFactor;
   };
 
-  const estimateFusedCost = (slice, nQubits) => {
-    // Do not fuse pure sparse cp/cz sequences into dense 4x4 matrix multiplication
-    if (slice.every((op) => op.kind === "cp" || op.kind === "cz")) {
-      return slice.length * 0.30 + 0.5;
-    }
-    if (slice.every(isDiagonalOp)) return 0.90;
+  const fusedMatrixCost = (nQubits) => {
     switch (nQubits) {
       case 1: return 1.0;
       case 2: return 1.25;
@@ -401,6 +456,7 @@ function costBasedFusion(ops, maxFusedQubits = 2, costFactor = 1.8) {
   const n = ops.length;
   const costs = new Float64Array(n);
   const fusionFrom = new Int32Array(n);
+  const maxLookback = 48;
 
   costs[0] = estimateOpCost(ops[0]);
   fusionFrom[0] = 0;
@@ -413,13 +469,30 @@ function costBasedFusion(ops, maxFusedQubits = 2, costFactor = 1.8) {
     if (!isFusableUnitary(ops[i], maxFusedQubits)) continue;
 
     const qSet = new Set(ops[i].qubits);
-    for (let j = i - 1; j >= 0; j--) {
-      if (!isFusableUnitary(ops[j], maxFusedQubits)) break;
-      for (const q of ops[j].qubits) qSet.add(q);
+    let allDiag = isDiagonalOp(ops[i]);
+    let sparseCount = (ops[i].kind === "cp" || ops[i].kind === "cz") ? 1 : 0;
+    const minJ = Math.max(0, i - maxLookback);
+
+    for (let j = i - 1; j >= minJ; j--) {
+      const opJ = ops[j];
+      if (!isFusableUnitary(opJ, maxFusedQubits)) break;
+      for (const q of opJ.qubits) qSet.add(q);
       if (qSet.size > maxFusedQubits) break;
 
-      const slice = ops.slice(j, i + 1);
-      const fusedCost = estimateFusedCost(slice, qSet.size) + (j > 0 ? costs[j - 1] : 0);
+      if (!isDiagonalOp(opJ)) allDiag = false;
+      if (opJ.kind === "cp" || opJ.kind === "cz") sparseCount++;
+
+      const sliceLen = i - j + 1;
+      let blockCost;
+      if (allDiag && sparseCount === sliceLen) {
+        blockCost = sliceLen * 0.30 + 0.5;
+      } else if (allDiag) {
+        blockCost = 0.90;
+      } else {
+        blockCost = fusedMatrixCost(qSet.size);
+      }
+
+      const fusedCost = blockCost + (j > 0 ? costs[j - 1] : 0);
       if (fusedCost < costs[i]) {
         costs[i] = fusedCost;
         fusionFrom[i] = j;
@@ -459,7 +532,8 @@ export function optimizeIR(ops, numQubits, opts = {}) {
   }
 
   const fusionThreshold = typeof opts.fusionThreshold === "number" ? opts.fusionThreshold : 10;
-  const maxFusedQubits = typeof opts.fusionMaxQubits === "number" ? Math.min(4, Math.max(2, opts.fusionMaxQubits)) : 2;
+  const maxFusedQubits = typeof opts.fusionMaxQubits === "number" ? Math.min(4, Math.max(2, opts.fusionMaxQubits)) : 4;
+  const maxDiagQubits = typeof opts.maxDiagQubits === "number" ? opts.maxDiagQubits : Math.min(4, maxFusedQubits + 1);
   const enableMultiFusion = numQubits >= fusionThreshold;
 
   const optimized = [];
@@ -469,7 +543,9 @@ export function optimizeIR(ops, numQubits, opts = {}) {
     if (!segment.length) return;
     let cur = fuseSingleQubitRuns(segment, numQubits);
     if (enableMultiFusion && cur.length >= 2) {
-      cur = fuseDiagonalRuns(cur, Math.min(4, maxFusedQubits + 1));
+      cur = packCommutingOps(cur, numQubits, Math.min(4, maxFusedQubits));
+      cur = fuseSingleQubitRuns(cur, numQubits);
+      cur = fuseDiagonalRuns(cur, maxDiagQubits);
       cur = costBasedFusion(cur, maxFusedQubits);
     }
     for (const op of cur) optimized.push(op);

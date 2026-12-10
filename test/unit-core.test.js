@@ -55,7 +55,7 @@ test("Validation & typed error hierarchy", () => {
   assert.throws(() => qcClean.addGate("cx", 0, [0, 0]), ValidationError);
   assert.throws(() => qcClean.addGate("cx", 0, [0]), ValidationError);
   qcClean.addGate("h", 0, 5);
-  assert.equal(qcClean.numQubits, 6); // QConvert auto-grows numQubits on larger valid non-negative wire
+  assert.equal(qcClean.numQubits, 6); // Auto-expands numQubits when wire >= current numQubits
   assert.throws(() => qcClean.measure(99, "c", 0), ValidationError);
   assert.throws(() => qcClean.measureAllMultishot(0), ValidationError);
   assert.throws(() => qcClean.measureAllMultishot(-5), ValidationError);
@@ -63,8 +63,13 @@ test("Validation & typed error hierarchy", () => {
   assert.throws(() => qcClean.run(null, { backend: "invalid_backend" }), ValidationError);
   assert.throws(() => qcClean.run(null, { precision: "float16" }), ValidationError);
   assert.throws(() => qcClean.run(null, { initialState: [0, 0, 0, 0] }), NumericalValidationError);
+  assert.equal(qcClean._engineOptions.backend, "auto");
   assert.equal(qcClean._engineOptions.precision, "float32");
   assert.equal(qcClean._engineOptions.maxQubits, 27);
+  assert.equal(qcClean._engineOptions.fusion, true);
+  assert.equal(qcClean._engineOptions.fusionThreshold, 10);
+  assert.equal(qcClean._engineOptions.fusionMaxQubits, 4);
+  assert.equal(qcClean._engineOptions.parallelThreshold, 16);
   assert.throws(() => estimateStatevectorMemory(51, "float64"), MemoryLimitError);
 
   assert.throws(() => {

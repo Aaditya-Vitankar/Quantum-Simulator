@@ -38,7 +38,7 @@
 Key architectural capabilities:
 
 - **Unified `QuantumCircuit` Interface**: Provides a 2D column-by-wire circuit builder, 55 built-in gates, safe expression parameters, custom subcircuits, multi-controlled gate generators, classical registers (`cregs`), conditional execution (`if(creg==val)`), state inspection methods, math utilities, 6 importers, and 18+ code/diagram exporters.
-- **Zero-Allocation `O(2^n)` Engine**: Evolves interleaved `Float32Array` (`complex64`, default, supporting up to `27` qubits in `1 GiB`) or `Float64Array` (`complex128`, optional) statevectors in place using strided bitwise kernels, subspace controlled kernels (`O(2^{n-c})`), identity/barrier elimination, algebraic gate cancellation, diagonal fusion, and cost-modeled multi-qubit unitary fusion.
+- **Zero-Allocation `O(2^n)` Engine**: Evolves interleaved `Float32Array` (`complex64`, default, supporting up to `27` qubits in `1 GiB`) or `Float64Array` (`complex128`, optional) statevectors in place using strided bitwise kernels, subspace controlled kernels (`O(2^{n-c})`), identity/barrier elimination, algebraic gate cancellation, topological commuting gate packing, diagonal fusion, and cost-modeled multi-qubit unitary fusion (`fusionMaxQubits = 4` default on CPU WASM/JS, capped at `2` on WebGPU).
 - **Hardware-Adaptive Execution**: Automatically chooses between:
   - `js`: Fast `TypedArray` kernels for small circuits (`<= 7` qubits) or universal fallback.
   - `wasm`: Baseline 32-bit WebAssembly linear memory kernels.
@@ -472,7 +472,7 @@ Sets persistent engine defaults stored in `this._engineOptions`. Accepts partial
     maxMemoryBytes: undefined, // Custom byte ceiling (overrides detected host cap)
     fusion: true,            // Enable IR gate fusion optimization
     fusionThreshold: 10,     // Minimum qubits before multi-qubit unitary/diagonal fusion engages
-    fusionMaxQubits: 2,      // Max qubits per fused unitary (clamped 2..4; forced to 1 on float32 CPU/threads)
+    fusionMaxQubits: 4,      // Max qubits per fused unitary (2..4; capped at 2 on WebGPU)
     parallelThreshold: 16,   // Minimum qubits for auto selection of wasm-threads
     seed: undefined          // Numeric seed for deterministic Mulberry32 PRNG
   }
@@ -1172,8 +1172,8 @@ Verified complete inventory of `circuit.basicGates` (count: **55**):
 When `backend === "auto"`, `selectBackend` evaluates conditions in this exact order:
 
 1. **Small circuits (`numQubits <= 7`, `<= 128` amplitudes):** Selects `js` (`reason: "small-circuit-js"`) to eliminate WASM boundary & thread-dispatch overhead.
-2. **Async WebGPU (`isAsync && precision === "float32"`):** Selects `webgpu` (`reason: "adaptive-webgpu-f32"`) when `webgpuAvailable && hasWebGPUExecutor && numQubits >= 16 && opCount >= 40` and `2^n * 8 <= webgpuLimits.maxStorageBufferBindingSize`.
-3. **Async Multithreaded WASM SIMD:** Selects `wasm-threads` (`reason: "adaptive-wasm-threads"`) when `isAsync && hasWorkerPool && caps.hasMultithreading && caps.logicalCores > 1 && numQubits >= parallelThreshold` (default `16`).
+2. **Async WebGPU (`isAsync && precision === "float32"`):** Selects `webgpu` (`reason: "adaptive-webgpu-f32"`) when `webgpuAvailable && hasWebGPUExecutor && numQubits >= 16 && opCount >= 40` and `2^n * 8 <= webgpuLimits.maxStorageBufferBindingSize` (fusion capped at `<= 2` qubits including 1Q/2Q diagonal gates for native WGSL compute shaders).
+3. **Async Multithreaded WASM SIMD:** Selects `wasm-threads` (`reason: "adaptive-wasm-threads"`) when `isAsync && hasWorkerPool && caps.hasMultithreading && caps.logicalCores > 1 && numQubits >= parallelThreshold` (default `16`). Runs all 21 gate & fused `diagn`/`matn` kernels natively in both `float32` (`f32x4` paired-complex SIMD) and `float64` (`f64x2` SIMD).
 4. **Single-Threaded WASM SIMD:** Selects `wasm-simd` (`reason: "adaptive-wasm-simd"`) when `caps.hasWasmSimd` (and WASM binary is already synchronously compiled or running via `runAsync()`).
 5. **Baseline Scalar WASM:** Selects `wasm` (`reason: "adaptive-wasm-scalar"`) when `caps.hasWasm`.
 6. **Universal JS Fallback:** Returns `js` (`reason: "fallback-js"`).
@@ -1194,7 +1194,7 @@ Memory footprint for `n` qubits (`estimateStatevectorMemory(n, precision)`):
 | `27` | `134,217,728` | `1 GiB` *(default `maxQubits` ceiling; fits WASM & browsers)* | `2 GiB` *(hits WASM ceiling)* |
 | `28` | `268,435,456` | `2 GiB` *(requires `backend: "js"` + `maxQubits >= 28`)* | `4 GiB` *(JS `ArrayBuffer` only on >=16 GiB hosts)* |
 
-> WebAssembly linear memory allocations reserve an additional `16,384` bytes (`WASM_HEADER_BYTES`) for aligned SIMD constants and matrix scratch, up to `wasmMaxMemoryBytes` (`2 GiB`). Default `maxQubits` is **`27`** (matching the `1 GiB` `float32` ceiling where WebAssembly, Worker Threads, and browser safe limits all succeed; hard ceiling `50` in `estimateStatevectorMemory`).
+> WebAssembly linear memory allocations reserve an additional `32,768` bytes (`WASM_HEADER_BYTES`) for aligned SIMD constants and per-worker matrix scratch, up to `wasmMaxMemoryBytes` (`2 GiB`). Default `maxQubits` is **`27`** (matching the `1 GiB` `float32` ceiling where WebAssembly, Worker Threads, and browser safe limits all succeed; hard ceiling `50` in `estimateStatevectorMemory`).
 
 ### 8.3 Low-Level Runtime & Memory Exports
 
@@ -1263,7 +1263,7 @@ Pre-compiles all supported WASM binaries (`scalar`, `simd`, and `simdThreads` if
 
 | Area | Behavior & Guarantees |
 | :--- | :--- |
-| **Numerical Precision** | Default `precision: "float32"` (`8 B/amplitude`, up to `27` qubits in `1 GiB`) delivers ~6–7 decimal digits of precision (`<= 1e-5` state accuracy) while enabling WebGPU compute & 2-complex `f32x4` SIMD kernels. Optional `"float64"` (`16 B/amplitude`) delivers full double precision (`~1e-15` single-amplitude accuracy, `~1e-12` across deep circuits) and faster multi-qubit CPU fusion. |
+| **Numerical Precision** | Default `precision: "float32"` (`8 B/amplitude`, up to `27` qubits in `1 GiB`) delivers ~6–7 decimal digits of precision (`<= 1e-5` state accuracy) while enabling WebGPU compute & 2-complex `f32x4` SIMD kernels. Optional `"float64"` (`16 B/amplitude`) delivers full double precision (`~1e-15` single-amplitude accuracy, `~1e-12` across deep circuits). |
 | **Zero-Amplitude Sampling Guard** | Both `measureAll()` and `measureAllMultishot()` ignore destructive interference residuals (`p <= 1e-26`), ensuring impossible basis states cannot be sampled even if `rng() === 0`. |
 | **Deterministic Seeding** | Passing `options.seed` to `run()`, `runAsync()`, `setEngineOptions()`, or `measureAllMultishot()` configures a deterministic Mulberry32 PRNG for repeatable measurements and histograms. |
 | **Clean Collapse / Reset** | `resetQubit()` and inline `measure`/`reset` operations project and renormalize the typed buffer in place and invalidate stale `collapsed` and `prob` caches automatically. |

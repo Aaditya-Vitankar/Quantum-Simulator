@@ -8,8 +8,8 @@ const require = createRequire(import.meta.url);
 
 let RefQuantumCircuit = null;
 try {
-  const refPath = process.env.QCONVERT_PATH
-    ? path.resolve(process.env.QCONVERT_PATH)
+  const refPath = process.env.REF_QC_PATH
+    ? path.resolve(process.env.REF_QC_PATH)
     : require.resolve("quantum-circuit");
   RefQuantumCircuit = require(refPath);
 } catch {
@@ -18,7 +18,7 @@ try {
 
 const oracleOpts = RefQuantumCircuit
   ? {}
-  : { skip: "Optional 'quantum-circuit' reference not installed (set QCONVERT_PATH to enable differential oracle tests)" };
+  : { skip: "Optional reference comparator not installed (set REF_QC_PATH to enable differential oracle tests)" };
 
 function extractStateMap(circ) {
   const N = 1 << circ.numQubits;
@@ -62,7 +62,7 @@ function compareCircuitsExact(simCirc, refCirc, tol = 1e-11, label = "") {
   }
 }
 
-test("Differential oracle: all 55 built-in gates match quantastica/quantum-circuit", oracleOpts, () => {
+test("Differential oracle: all 55 built-in gates match reference QuantumCircuit", oracleOpts, () => {
   const refProto = new RefQuantumCircuit(1);
   const simProto = new QuantumCircuit(1);
   const gateNames = Object.keys(refProto.basicGates);
@@ -311,7 +311,7 @@ test("Differential oracle: 60 randomized circuits across 1..8 qubits & gate fusi
   }
 });
 
-test("Differential oracle: 100% QConvert wrapper & exporter API parity", oracleOpts, () => {
+test("Differential oracle: 100% QuantumCircuit wrapper & exporter API parity", oracleOpts, () => {
   const oProto = new Set(Object.getOwnPropertyNames(QuantumCircuit.prototype));
   const rProto = new Set(Object.getOwnPropertyNames(RefQuantumCircuit.prototype));
   const missingMethods = [...rProto].filter((k) => !oProto.has(k));
