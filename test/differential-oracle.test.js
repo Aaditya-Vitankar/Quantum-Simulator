@@ -133,10 +133,10 @@ test("Differential oracle: Issue_97, QFT, QASM roundtrip, Quil, Qobj, IonQ, Save
   s97.run(null, { precision: "float64" });
   compareCircuitsExact(s97, r97, 1e-11, "Issue_97");
 
-  // Also verify default float32 precision stays tightly accurate (< 1e-5)
+  // Also verify explicit float32 precision stays tightly accurate (< 1e-5)
   const s97F32 = makeIssue97(QuantumCircuit);
-  s97F32.run();
-  compareCircuitsExact(s97F32, r97, 1e-5, "Issue_97-f32-default");
+  s97F32.run(null, { precision: "float32" });
+  compareCircuitsExact(s97F32, r97, 1e-5, "Issue_97-f32");
 
   // Round-trip QASM & Quil
   const exportedQasm = s97.exportToQASM();
