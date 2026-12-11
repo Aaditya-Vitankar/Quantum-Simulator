@@ -64,8 +64,8 @@ test("Validation & typed error hierarchy", () => {
   assert.throws(() => qcClean.run(null, { precision: "float16" }), ValidationError);
   assert.throws(() => qcClean.run(null, { initialState: [0, 0, 0, 0] }), NumericalValidationError);
   assert.equal(qcClean._engineOptions.backend, "auto");
-  assert.equal(qcClean._engineOptions.precision, "float32");
-  assert.equal(qcClean._engineOptions.maxQubits, 27);
+  assert.equal(qcClean._engineOptions.precision, "float64");
+  assert.equal(qcClean._engineOptions.maxQubits, 26);
   assert.equal(qcClean._engineOptions.fusion, true);
   assert.equal(qcClean._engineOptions.fusionThreshold, 10);
   assert.equal(qcClean._engineOptions.fusionMaxQubits, 4);
@@ -73,12 +73,12 @@ test("Validation & typed error hierarchy", () => {
   assert.throws(() => estimateStatevectorMemory(51, "float64"), MemoryLimitError);
 
   assert.throws(() => {
-    const overDefault = new QuantumCircuit(28);
+    const overDefault = new QuantumCircuit(27);
     overDefault.run();
   }, MemoryLimitError);
 
   assert.throws(() => {
-    const big = new QuantumCircuit(27);
+    const big = new QuantumCircuit(26);
     big.setEngineOptions({ maxQubits: 25 });
     big.run();
   }, MemoryLimitError);
@@ -113,19 +113,18 @@ test("Qubit ordering (Qiskit little-endian default vs reverseBitOrder)", () => {
 });
 
 test("Analytical single-qubit, controlled, multi-qubit, and custom gates", () => {
-  // Default float32 accuracy (<= 1e-5) + explicit float64 double-precision accuracy (<= 1e-12)
+  // Default float64 double-precision accuracy (<= 1e-12) + explicit float32 accuracy (<= 1e-5)
   const c1 = new QuantumCircuit(1);
   c1.addGate("h", 0, 0);
   c1.addGate("s", 1, 0);
   c1.addGate("t", 2, 0);
-  c1.run(); // float32 default
+  c1.run(); // float64 default
+  assertAmp(c1, 0, Math.SQRT1_2, 0, 1e-12);
+  assertAmp(c1, 1, Math.SQRT1_2 * Math.cos(3 * Math.PI / 4), Math.SQRT1_2 * Math.sin(3 * Math.PI / 4), 1e-12);
+
+  c1.run(null, { precision: "float32" });
   assertAmp(c1, 0, Math.SQRT1_2, 0, 1e-5);
   assertAmp(c1, 1, Math.SQRT1_2 * Math.cos(3 * Math.PI / 4), Math.SQRT1_2 * Math.sin(3 * Math.PI / 4), 1e-5);
-
-  c1.run(null, { precision: "float64" });
-  // H|0> = (|0>+|1>)/sqrt2; S(|1>) = i|1>; T(|1>) = exp(i*pi/4)|1> => i*exp(i*pi/4) = exp(i*3pi/4)
-  assertAmp(c1, 0, Math.SQRT1_2, 0);
-  assertAmp(c1, 1, Math.SQRT1_2 * Math.cos(3 * Math.PI / 4), Math.SQRT1_2 * Math.sin(3 * Math.PI / 4));
 
   // Bell state + partialTrace + angles
   const bell = new QuantumCircuit(2);
@@ -300,4 +299,77 @@ test("Adversarial edge cases: destructive interference RNG=0, Float64Array(2N) i
   cOver.addGate("measure", 3, 0, { creg: { name: "c", bit: 2 } }); // overwrite bit 2 -> c = 0
   cOver.run(null, { strictMode: true });
   assert.equal(cOver.getCregValue("c"), 0);
+});
+
+test("ComplexValue arithmetic methods, O(k) 21Q MCX/MCU1, single-pass Bloch, topStates & QASM fixes", async () => {
+  // 1. ComplexValue math.js-style arithmetic methods on circuit.state[i]
+  const cBell = new QuantumCircuit(2);
+  cBell.addGate("h", 0, 0);
+  cBell.addGate("cx", 1, [0, 1]);
+  cBell.run();
+  const a0 = cBell.state[0];
+  assert.ok(Math.abs(a0.mul(a0).re - 0.5) < 1e-12);
+  assert.ok(a0.add({ re: 0, im: 1 }).equals({ re: a0.re, im: 1 }));
+  assert.ok(a0.sub(a0).equals(0));
+  assert.ok(a0.div(a0).equals(1));
+  assert.ok(a0.neg().equals({ re: -a0.re, im: -a0.im }));
+  assert.ok(Math.abs(a0.mul(a0.inverse()).re - 1) < 1e-12);
+  assert.ok(Math.abs(a0.toPolar().r - Math.SQRT1_2) < 1e-12);
+  assert.ok(Math.abs(a0.sqrt().mul(a0.sqrt()).re - a0.re) < 1e-12);
+
+  // 2. Single-pass Bloch angles: maximally mixed Bell qubits clamp theta/phi to 0
+  const blochBell = cBell.angles();
+  assert.equal(blochBell.length, 2);
+  assert.equal(blochBell[0].radius, 0);
+  assert.equal(blochBell[0].theta, 0);
+  assert.equal(blochBell[0].phi, 0);
+  assert.equal(blochBell[1].theta, 0);
+
+  // Also test high-wire (>12 qubits) Bloch + topStates + getReadoutSummary consistency
+  const c14 = new QuantumCircuit(14);
+  for (let q = 0; q < 14; q++) c14.addGate("h", 0, q);
+  c14.addGate("rz", 1, 13, { params: { phi: Math.PI / 3 } });
+  c14.run();
+  const readout = c14.getReadoutSummary({ topK: 16 });
+  assert.equal(readout.topStates.length, 16);
+  assert.equal(readout.probabilities.length, 14);
+  assert.equal(readout.angles.length, 14);
+  assert.ok(Math.abs(readout.angles[13].x - Math.cos(Math.PI / 3)) < 1e-9);
+  assert.ok(Math.abs(readout.angles[13].y - Math.sin(Math.PI / 3)) < 1e-9);
+  for (let w = 0; w < 14; w++) {
+    const pt = c14.partialTrace(w);
+    const expectedZ = pt[0][0].re - pt[1][1].re;
+    assert.ok(Math.abs(readout.angles[w].z - expectedZ) < 1e-9);
+  }
+
+  // 3. O(k) 21-qubit MCX / MCU1 registration & execution without OOM (Grover oracle/diffuser)
+  const c21 = new QuantumCircuit(21);
+  const mcx20 = c21.registerMCXGate(20);
+  const mcu1_20 = c21.registerMCU1Gate(20);
+  assert.equal(c21.customGates[mcx20].gates[0].length, 0);
+  const wires21 = Array.from({ length: 21 }, (_, i) => i);
+  for (let q = 0; q < 20; q++) c21.addGate("x", 0, q);
+  c21.addGate(mcx20, 1, wires21);
+  c21.addGate(mcu1_20, 2, wires21, { params: { lambda: "pi" } });
+  await c21.runAsync(null, { backend: "wasm-simd", precision: "float32" });
+  const top = c21.topStates(4);
+  assert.equal(top.length, 1);
+  assert.equal(top[0].index, (1 << 21) - 1);
+  assert.ok(Math.abs(top[0].re + 1) < 1e-5); // -|111...1>
+  c21.dispose();
+
+  // 4. QASM EOF syntax error line reporting (> 0) & 5-qubit roundtrip parity
+  const cQasmErr = new QuantumCircuit();
+  const errs = [];
+  cQasmErr.importQASM('OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[2];\nh q[0];\nx q[1]', (e) => errs.push(...e));
+  assert.equal(errs.length, 1);
+  assert.equal(errs[0].line, 5);
+
+  const c5 = new QuantumCircuit(5);
+  c5.addGate("h", 0, 0);
+  c5.addGate("cx", 1, [0, 4]);
+  const qasm5 = c5.exportToQASM();
+  const c5Back = new QuantumCircuit();
+  c5Back.importQASM(qasm5);
+  assert.equal(c5Back.numQubits, 5);
 });

@@ -272,7 +272,7 @@ export class WasmExecutor {
       }
       case "mcx": {
         const fn = isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32;
-        if (fn && op.allQubits.length <= 16) {
+        if (fn && op.allQubits.length <= 30) {
           this._writeSorted(op.allQubits);
           fn(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
           return;
@@ -281,7 +281,7 @@ export class WasmExecutor {
       }
       case "cu2x2": {
         const fn = isF64 ? ex.apply_controlled_u2x2_f64 : ex.apply_controlled_u2x2_f32;
-        if (fn && op.allQubits.length <= 16) {
+        if (fn && op.allQubits.length <= 30) {
           this.hdrF64.set(op.mat, 0);
           this._writeSorted(op.allQubits);
           fn(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
@@ -404,7 +404,7 @@ export function applyOpOnViewJS(op, view, numQubits) {
     case "ccx": jsKernels.applyCCX(view, numQubits, op.c0, op.c1, op.tgt); return;
     case "cswap": jsKernels.applyCSwap(view, numQubits, op.ctrl, op.q0, op.q1); return;
     case "mcx": jsKernels.applyMCX(view, numQubits, op.ctrls, op.tgt, op.ctrlValMask); return;
-    case "cu2x2": jsKernels.applyControlled1Q(view, numQubits, op.ctrls, op.tgt, op.mat); return;
+    case "cu2x2": jsKernels.applyControlled1Q(view, numQubits, op.ctrls, op.tgt, op.mat, op.ctrlValMask); return;
     case "xx": jsKernels.applyXX(view, numQubits, op.q0, op.q1, op.c, op.s); return;
     case "yy": jsKernels.applyYY(view, numQubits, op.q0, op.q1, op.c, op.s); return;
     case "zz": jsKernels.applyZZ(view, numQubits, op.q0, op.q1, op.c, op.s); return;

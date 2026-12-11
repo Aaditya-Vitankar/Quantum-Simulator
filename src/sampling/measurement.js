@@ -236,18 +236,109 @@ export function partialTrace1Q(view, numQubits, qubit, reverseBitOrder = false) 
 
 /**
  * Compute Bloch sphere angles & Cartesian coordinates for every qubit,
- * matching QuantumCircuit.angles() rounding and coordinate conventions.
+ * using cache-tiled single-pass reduction for low wires and sequential streaming for high wires.
+ * Clamps maximally mixed qubits (radius < 1e-14) deterministically to theta = 0, phi = 0.
  */
 export function computeBlochAngles(view, numQubits, reverseBitOrder = false) {
+  if (numQubits <= 0) return [];
+  const N = Math.pow(2, numQubits);
+  const r11 = new Float64Array(numQubits);
+  const r01r = new Float64Array(numQubits);
+  const r01i = new Float64Array(numQubits);
+  let totalNorm2 = 0;
+
+  // Cache-tiled single pass for marginal probabilities + off-diagonal coherences on low wires (qPos <= 11)
+  const TILE_BITS = Math.min(numQubits, 12);
+  const TILE_SIZE = 1 << TILE_BITS;
+
+  for (let tileBase = 0; tileBase < N; tileBase += TILE_SIZE) {
+    const tileEnd = Math.min(N, tileBase + TILE_SIZE);
+    for (let i = tileBase; i < tileEnd; i++) {
+      const pIdx = i * 2;
+      const r = view[pIdx];
+      const im = view[pIdx + 1];
+      if (r === 0 && im === 0) continue;
+      const p = r * r + im * im;
+      totalNorm2 += p;
+      if (i < 0x80000000) {
+        let bits = i;
+        while (bits) {
+          const lsb = bits & -bits;
+          const bitPos = 31 - Math.clz32(lsb);
+          r11[bitPos] += p;
+          bits ^= lsb;
+        }
+      } else {
+        for (let bitPos = 0; bitPos < numQubits; bitPos++) {
+          if (Math.floor(i / Math.pow(2, bitPos)) % 2 === 1) {
+            r11[bitPos] += p;
+          }
+        }
+      }
+    }
+
+    for (let qPos = 0; qPos < TILE_BITS; qPos++) {
+      const stride = 1 << qPos;
+      const step = stride << 1;
+      let accR = 0;
+      let accI = 0;
+      for (let base = tileBase; base < tileEnd; base += step) {
+        const end = base + stride;
+        for (let j = base; j < end; j++) {
+          const p0 = j * 2;
+          const p1 = (j + stride) * 2;
+          const r0 = view[p0];
+          const i0 = view[p0 + 1];
+          const r1 = view[p1];
+          const i1 = view[p1 + 1];
+          if ((r0 !== 0 || i0 !== 0) && (r1 !== 0 || i1 !== 0)) {
+            accR += r0 * r1 + i0 * i1;
+            accI += i0 * r1 - r0 * i1;
+          }
+        }
+      }
+      r01r[qPos] += accR;
+      r01i[qPos] += accI;
+    }
+  }
+
+  // Sequential streaming pass for high wires (qPos >= 12)
+  for (let qPos = TILE_BITS; qPos < numQubits; qPos++) {
+    const stride = Math.pow(2, qPos);
+    const step = stride * 2;
+    let accR = 0;
+    let accI = 0;
+    for (let base = 0; base < N; base += step) {
+      const end = base + stride;
+      for (let j = base; j < end; j++) {
+        const p0 = j * 2;
+        const p1 = (j + stride) * 2;
+        const r0 = view[p0];
+        const i0 = view[p0 + 1];
+        const r1 = view[p1];
+        const i1 = view[p1 + 1];
+        if ((r0 !== 0 || i0 !== 0) && (r1 !== 0 || i1 !== 0)) {
+          accR += r0 * r1 + i0 * i1;
+          accI += i0 * r1 - r0 * i1;
+        }
+      }
+    }
+    r01r[qPos] = accR;
+    r01i[qPos] = accI;
+  }
+
   const result = new Array(numQubits);
   for (let wire = 0; wire < numQubits; wire++) {
-    const trace = partialTrace1Q(view, numQubits, wire, reverseBitOrder);
-    const x = trace[0][1].re + trace[1][0].re;
-    const y = trace[1][0].im - trace[0][1].im;
-    const z = trace[0][0].re - trace[1][1].re;
+    const qPos = reverseBitOrder ? (numQubits - 1) - wire : wire;
+    const rho11 = r11[qPos];
+    const rho00 = totalNorm2 - rho11;
+    const x = 2 * r01r[qPos];
+    const y = -2 * r01i[qPos];
+    const z = rho00 - rho11;
     const radius = Math.sqrt(x * x + y * y + z * z);
-    const theta = Math.max(0, Math.PI / 2 - Math.atan2(z, Math.sqrt(y * y + x * x)));
-    const phi = Math.atan2(y, x);
+    const isMixed = radius < 1e-14;
+    const theta = isMixed ? 0 : Math.max(0, Math.PI / 2 - Math.atan2(z, Math.sqrt(y * y + x * x)));
+    const phi = isMixed ? 0 : Math.atan2(y, x);
     result[wire] = {
       theta: roundFloat(theta, 12),
       phi: roundFloat(phi, 12),
@@ -260,4 +351,101 @@ export function computeBlochAngles(view, numQubits, reverseBitOrder = false) {
     };
   }
   return result;
+}
+
+/**
+ * Extract the top `limit` highest-probability non-zero basis states in a single O(2^n log K) pass
+ * without allocating 2^n JS objects.
+ * @param {Float64Array|Float32Array} view
+ * @param {number} numQubits
+ * @param {number} [limit=1024]
+ * @param {boolean} [reverseBitOrder=false]
+ */
+export function computeTopStates(view, numQubits, limit = 1024, reverseBitOrder = false) {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new ValidationError(`Invalid topStates limit: ${limit}. Expected positive integer.`);
+  }
+  const N = Math.pow(2, numQubits);
+  const K = Math.min(limit, N);
+  const heapP = new Float64Array(K);
+  const heapIdx = new Float64Array(K);
+  let heapLen = 0;
+
+  const siftUp = (pos) => {
+    const p = heapP[pos];
+    const idx = heapIdx[pos];
+    while (pos > 0) {
+      const parent = (pos - 1) >> 1;
+      if (heapP[parent] <= p) break;
+      heapP[pos] = heapP[parent];
+      heapIdx[pos] = heapIdx[parent];
+      pos = parent;
+    }
+    heapP[pos] = p;
+    heapIdx[pos] = idx;
+  };
+
+  const siftDown = (pos) => {
+    const p = heapP[pos];
+    const idx = heapIdx[pos];
+    const half = heapLen >> 1;
+    while (pos < half) {
+      let child = (pos << 1) + 1;
+      const right = child + 1;
+      if (right < heapLen && heapP[right] < heapP[child]) child = right;
+      if (p <= heapP[child]) break;
+      heapP[pos] = heapP[child];
+      heapIdx[pos] = heapIdx[child];
+      pos = child;
+    }
+    heapP[pos] = p;
+    heapIdx[pos] = idx;
+  };
+
+  const revMask = (idx) => {
+    let out = 0;
+    for (let b = 0; b < numQubits; b++) {
+      if (idx & (1 << b)) out |= (1 << (numQubits - 1 - b));
+    }
+    return out;
+  };
+
+  for (let i = 0; i < N; i++) {
+    const pIdx = i * 2;
+    const r = view[pIdx];
+    const im = view[pIdx + 1];
+    if (r === 0 && im === 0) continue;
+    const p = r * r + im * im;
+    if (p === 0) continue;
+    if (heapLen < K) {
+      heapP[heapLen] = p;
+      heapIdx[heapLen] = i;
+      siftUp(heapLen++);
+    } else if (p > heapP[0]) {
+      heapP[0] = p;
+      heapIdx[0] = i;
+      siftDown(0);
+    }
+  }
+
+  const out = new Array(heapLen);
+  for (let j = 0; j < heapLen; j++) {
+    const rawIdx = heapIdx[j];
+    const displayIdx = reverseBitOrder ? revMask(rawIdx) : rawIdx;
+    const re = roundFloat(view[rawIdx * 2], 14);
+    const im = roundFloat(view[rawIdx * 2 + 1], 14);
+    const p = heapP[j];
+    out[j] = {
+      index: displayIdx,
+      indexBinStr: displayIdx.toString(2).padStart(numQubits, "0"),
+      re,
+      im,
+      amplitude: new ComplexValue(re, im),
+      probability: p,
+      chance: p * 100,
+      phase: Math.atan2(im, re)
+    };
+  }
+  out.sort((a, b) => b.probability - a.probability || a.index - b.index);
+  return out;
 }

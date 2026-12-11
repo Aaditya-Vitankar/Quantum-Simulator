@@ -51,15 +51,15 @@ src/
 ## 2. Statevector Representation & Memory Strategy
 
 ### Layout Choice: Interleaved Complex Pairs (`[re_0, im_0, re_1, im_1, ...]`)
-- **Complex64 (Default, `precision: "float32"`):** `Float32Array` of length `2^(n+1)` (`2^n × 8` bytes, up to `27` qubits in `1 GiB`), unlocking WebGPU compute & 2-complex `f32x4` WASM SIMD kernels.
-- **Complex128 (Optional, `precision: "float64"`):** `Float64Array` of length `2^(n+1)` (`2^n × 16` bytes), naturally 16-byte aligned in `ArrayBuffer` / `SharedArrayBuffer` / `WebAssembly.Memory`.
+- **Complex128 (Default, `precision: "float64"`):** `Float64Array` of length `2^(n+1)` (`2^n × 16` bytes, up to `26` qubits in `1 GiB`), naturally 16-byte aligned in `ArrayBuffer` / `SharedArrayBuffer` / `WebAssembly.Memory`.
+- **Complex64 (Optional, `precision: "float32"`):** `Float32Array` of length `2^(n+1)` (`2^n × 8` bytes, up to `27` qubits in `1 GiB`), unlocking WebGPU compute & 2-complex `f32x4` WASM SIMD kernels.
 - **Advantages over Split Real/Imag (`SoA`):**
   1. Single allocation and single base pointer (`buf[2*i]`, `buf[2*i+1]`).
   2. Each complex amplitude `(re, im)` occupies contiguous bytes in the same cache line (half the TLB & cache-stream misses on strided multi-qubit gates).
   3. Direct `v128.load` / `v128.store` mapping to WebAssembly `f32x4` (two complex numbers per SIMD register) and `f64x2` (one complex number per SIMD register), plus direct alignment with WGSL `vec2<f32>`.
 
 ### Memory Safety & Reuse
-- **Pre-allocation estimation:** Before allocating `2^n × bytesPerAmplitude`, check against configured `maxQubits` (default `27`) / `maxMemoryBytes`, `navigator.deviceMemory` heuristics (browser) or `os.totalmem()` (Node), and WebAssembly linear memory limits (`<= 2 GiB`).
+- **Pre-allocation estimation:** Before allocating `2^n × bytesPerAmplitude`, check against configured `maxQubits` (default `26`) / `maxMemoryBytes`, `navigator.deviceMemory` heuristics (browser) or `os.totalmem()` (Node), and WebAssembly linear memory limits (`<= 2 GiB`).
 - **Buffer pooling / in-place reuse:** `StateBuffer` reuses allocated typed/WASM buffers across repeated `run()` calls and across dynamic multishot re-executions (`measureAllMultishot`) when `numQubits` and `precision` do not grow, and exposes `.dispose()` to release large buffers promptly.
 - **Lazy `circuit.state` Proxy:** Never materializes `2^n` JS objects unless a caller explicitly calls `stateAsArray()`, `stateAsSimpleArray()`, or enumerates `circuit.state`.
 

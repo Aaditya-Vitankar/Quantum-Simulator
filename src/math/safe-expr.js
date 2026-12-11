@@ -79,6 +79,45 @@ export class ComplexValue {
     return new ComplexValue(this.re, this.im);
   }
 
+  add(other) {
+    return toComplex(complexAdd(this, other));
+  }
+
+  sub(other) {
+    return toComplex(complexSub(this, other));
+  }
+
+  mul(other) {
+    return toComplex(complexMul(this, other));
+  }
+
+  div(other) {
+    return toComplex(complexDiv(this, other));
+  }
+
+  neg() {
+    return new ComplexValue(-this.re, -this.im);
+  }
+
+  inverse() {
+    return toComplex(complexDiv(1, this));
+  }
+
+  sqrt() {
+    return toComplex(complexSqrt(this));
+  }
+
+  toPolar() {
+    return { r: this.abs(), phi: this.arg() };
+  }
+
+  equals(other) {
+    if (other === null || other === undefined) return false;
+    if (typeof other === "number") return this.re === other && this.im === 0;
+    if (isComplexValue(other)) return this.re === other.re && this.im === other.im;
+    return false;
+  }
+
   toString() {
     const r = this.re;
     const i = this.im;

@@ -38,7 +38,7 @@
 Key architectural capabilities:
 
 - **Unified `QuantumCircuit` Interface**: Provides a 2D column-by-wire circuit builder, 55 built-in gates, safe expression parameters, custom subcircuits, multi-controlled gate generators, classical registers (`cregs`), conditional execution (`if(creg==val)`), state inspection methods, math utilities, 6 importers, and 18+ code/diagram exporters.
-- **Zero-Allocation `O(2^n)` Engine**: Evolves interleaved `Float32Array` (`complex64`, default, supporting up to `27` qubits in `1 GiB`) or `Float64Array` (`complex128`, optional) statevectors in place using strided bitwise kernels, subspace controlled kernels (`O(2^{n-c})`), identity/barrier elimination, algebraic gate cancellation, topological commuting gate packing, diagonal fusion, and cost-modeled multi-qubit unitary fusion (`fusionMaxQubits = 4` default on CPU WASM/JS, capped at `2` on WebGPU).
+- **Zero-Allocation `O(2^n)` Engine**: Evolves interleaved `Float64Array` (`complex128`, default, supporting up to `26` qubits in `1 GiB`) or `Float32Array` (`complex64`, optional, enabling WebGPU & up to `27` qubits in `1 GiB`) statevectors in place using strided bitwise kernels, subspace controlled kernels (`O(2^{n-c})`), identity/barrier elimination, algebraic gate cancellation, topological commuting gate packing, diagonal fusion, and cost-modeled multi-qubit unitary fusion (`fusionMaxQubits = 4` default on CPU WASM/JS, capped at `2` on WebGPU).
 - **Hardware-Adaptive Execution**: Automatically chooses between:
   - `js`: Fast `TypedArray` kernels for small circuits (`<= 7` qubits) or universal fallback.
   - `wasm`: Baseline 32-bit WebAssembly linear memory kernels.
@@ -174,7 +174,7 @@ For 2+ qubit gates defined in `basicGates` (`cx`, `cu1`, `swap`, etc.) or matric
 ### Complex Numbers & `circuit.state`
 
 - Individual amplitudes exposed via `circuit.state[i]` or `stateAsSimpleArray()` are `ComplexValue` instances `{ re, im }` with helper methods:
-  - `.abs()`, `.arg()`, `.conjugate()`, `.neg()`, `.add(other)`, `.sub(other)`, `.mul(other)`, `.div(other)`, `.toString()`
+  - `.abs()`, `.arg()`, `.conjugate()`, `.clone()`, `.neg()`, `.add(other)`, `.sub(other)`, `.mul(other)`, `.div(other)`, `.inverse()`, `.sqrt()`, `.toPolar()`, `.equals(other)`, `.toString()`
   - Prototype getter `.mathjs` returning `"Complex"` (compatible with consumers inspecting `amp.mathjs === "Complex"`).
 - `circuit.state` is a **zero-copy lazy Proxy** over the underlying `Float64Array`/`Float32Array` buffer. It never materializes `2^n` JavaScript objects unless you iterate or index into it.
 - Serializing `JSON.stringify(circuit.state)` invokes the Proxy's `toJSON()` trap and emits the sparse non-zero amplitude dictionary:
@@ -395,7 +395,7 @@ const controller = new AbortController();
 
 await qc.runAsync(null, {
   backend: "auto",         // "auto" | "js" | "wasm" | "wasm-simd" | "wasm-threads" | "webgpu"
-  precision: "float32",    // "float32" (default) | "float64" (double precision)
+  precision: "float64",    // "float64" (default) | "float32" (WebGPU / 50% RAM)
   fusion: true,            // IR gate fusion
   timeoutMs: 10000,        // Abort if execution exceeds 10s
   signal: controller.signal
@@ -467,8 +467,8 @@ Sets persistent engine defaults stored in `this._engineOptions`. Accepts partial
   ```js
   {
     backend: "auto",         // "auto" | "js" | "wasm" | "wasm-simd" | "wasm-threads" | "webgpu"
-    precision: "float32",    // "float32" (default) | "float64"
-    maxQubits: 27,           // Hard safety qubit limit before allocation (1 GiB in float32)
+    precision: "float64",    // "float64" (default) | "float32"
+    maxQubits: 26,           // Hard safety qubit limit before allocation (1 GiB in float64)
     maxMemoryBytes: undefined, // Custom byte ceiling (overrides detected host cap)
     fusion: true,            // Enable IR gate fusion optimization
     fusionThreshold: 10,     // Minimum qubits before multi-qubit unitary/diagonal fusion engages
@@ -513,7 +513,7 @@ Synchronously compiles, optimizes, selects a backend, initializes state, and exe
   - `initialValues` (`number[] | null | undefined`): Per-wire `0`/`1` initial computational basis values (e.g., `[0, 1]`). Throws `ValidationError` if non-null/defined and not an `Array`.
   - `options` (`object`, optional):
     - `backend` (`"auto" | "js" | "wasm" | "wasm-simd"`): Explicitly requesting `"wasm-threads"` or `"webgpu"` in synchronous `run()` throws `CapabilityError`.
-    - `precision` (`"float32" | "float64"`): Overrides precision for this run (default `"float32"`). Invalid values throw `ValidationError`.
+    - `precision` (`"float64" | "float32"`): Overrides precision for this run (default `"float64"`). Invalid values throw `ValidationError`.
     - `fusion` (`boolean`): Override IR fusion toggle.
     - `fusionThreshold` (`number`): Override fusion qubit threshold.
     - `fusionMaxQubits` (`number`): Override max fused qubits (`2..4`).
@@ -762,6 +762,11 @@ qc.getRawGate(qc.basicGates.rx, { params: { theta: "pi/4" } });
 #### `circuit.getStatevectorView()`
 
 Returns the raw backing `Float64Array` or `Float32Array` of interleaved `[re_0, im_0, re_1, im_1, ...]` pairs (length `2^(n+1)`), allocating it if not yet created. Calling `dispose()` detaches/releases this view.
+
+#### `circuit.topStates(limit = 1024, reverseBits = false)` / `circuit.getReadoutSummary({ topK = 1024, reverseBits = false })`
+
+- **`topStates(limit, reverseBits)`:** Extracts the top `limit` highest-probability non-zero basis states in a single `O(2^n log K)` scan without allocating `2^n` JS objects, returning `{ index, indexBinStr, re, im, amplitude, probability, chance, phase }[]` sorted by descending probability.
+- **`getReadoutSummary({ topK, reverseBits })`:** Returns `{ topStates, probabilities, angles }` in one call for low-latency UI/worker updates.
 
 #### `circuit.stateAsArray(onlyPossible = false, skipItems = 0, blockSize, reverseBits = false)`
 
@@ -1184,17 +1189,17 @@ Pinning an unavailable backend explicitly (e.g., `backend: "webgpu"` on Node wit
 
 Memory footprint for `n` qubits (`estimateStatevectorMemory(n, precision)`):
 
-| Qubits (`n`) | Amplitudes (`2^n`) | `float32` (8 B/amp, default) | `float64` (16 B/amp, optional) |
+| Qubits (`n`) | Amplitudes (`2^n`) | `float64` (16 B/amp, default) | `float32` (8 B/amp, optional) |
 | :---: | :---: | :---: | :---: |
-| `10` | `1,024` | `8 KiB` | `16 KiB` |
-| `16` | `65,536` | `512 KiB` | `1 MiB` |
-| `20` | `1,048,576` | `8 MiB` | `16 MiB` |
-| `24` | `16,777,216` | `128 MiB` | `256 MiB` |
-| `26` | `67,108,864` | `512 MiB` | `1 GiB` |
-| `27` | `134,217,728` | `1 GiB` *(default `maxQubits` ceiling; fits WASM & browsers)* | `2 GiB` *(hits WASM ceiling)* |
-| `28` | `268,435,456` | `2 GiB` *(requires `backend: "js"` + `maxQubits >= 28`)* | `4 GiB` *(JS `ArrayBuffer` only on >=16 GiB hosts)* |
+| `10` | `1,024` | `16 KiB` | `8 KiB` |
+| `16` | `65,536` | `1 MiB` | `512 KiB` |
+| `20` | `1,048,576` | `16 MiB` | `8 MiB` |
+| `24` | `16,777,216` | `256 MiB` | `128 MiB` |
+| `26` | `67,108,864` | `1 GiB` *(default `maxQubits` ceiling)* | `512 MiB` |
+| `27` | `134,217,728` | `2 GiB` *(hits WASM ceiling; requires `maxQubits >= 27`)* | `1 GiB` *(requires `maxQubits >= 27`)* |
+| `28` | `268,435,456` | `4 GiB` *(JS `ArrayBuffer` only on >=16 GiB hosts)* | `2 GiB` *(requires `backend: "js"` + `maxQubits >= 28`)* |
 
-> WebAssembly linear memory allocations reserve an additional `32,768` bytes (`WASM_HEADER_BYTES`) for aligned SIMD constants and per-worker matrix scratch, up to `wasmMaxMemoryBytes` (`2 GiB`). Default `maxQubits` is **`27`** (matching the `1 GiB` `float32` ceiling where WebAssembly, Worker Threads, and browser safe limits all succeed; hard ceiling `50` in `estimateStatevectorMemory`).
+> WebAssembly linear memory allocations reserve an additional `32,768` bytes (`WASM_HEADER_BYTES`) for aligned SIMD constants and per-worker matrix scratch, up to `wasmMaxMemoryBytes` (`2 GiB`). Default `maxQubits` is **`26`** (matching the `1 GiB` `float64` ceiling where WebAssembly, Worker Threads, and browser safe limits all succeed; set `maxQubits: 27` with `precision: "float32"` for 27Q in `1 GiB`; hard ceiling `50` in `estimateStatevectorMemory`).
 
 ### 8.3 Low-Level Runtime & Memory Exports
 
@@ -1225,7 +1230,7 @@ Verified capability object returned in Node.js (and populated symmetrically in b
 }
 ```
 
-#### `estimateStatevectorMemory(numQubits, precision = "float32")`
+#### `estimateStatevectorMemory(numQubits, precision = "float64")`
 
 Verified response for `(20, "float32")` and `(20, "float64")`:
 
@@ -1251,7 +1256,7 @@ sb.initBasisState(5);                                   // Sets amplitude 5 to 1
 sb.dispose();                                           // Releases memory immediately
 ```
 
-`allocate(numQubits, precision = "float32", mode = "arraybuffer", limits = {})` enforces `limits.maxQubits` (default `27`), `limits.maxMemoryBytes`, and `caps.wasmMaxMemoryBytes`, and reuses compatible buffers without re-allocating.
+`allocate(numQubits, precision = "float64", mode = "arraybuffer", limits = {})` enforces `limits.maxQubits` (default `26`), `limits.maxMemoryBytes`, and `caps.wasmMaxMemoryBytes`, and reuses compatible buffers without re-allocating.
 
 #### `await warmUpWasmAsync()`
 
@@ -1263,7 +1268,7 @@ Pre-compiles all supported WASM binaries (`scalar`, `simd`, and `simdThreads` if
 
 | Area | Behavior & Guarantees |
 | :--- | :--- |
-| **Numerical Precision** | Default `precision: "float32"` (`8 B/amplitude`, up to `27` qubits in `1 GiB`) delivers ~6–7 decimal digits of precision (`<= 1e-5` state accuracy) while enabling WebGPU compute & 2-complex `f32x4` SIMD kernels. Optional `"float64"` (`16 B/amplitude`) delivers full double precision (`~1e-15` single-amplitude accuracy, `~1e-12` across deep circuits). |
+| **Numerical Precision** | Default `precision: "float64"` (`16 B/amplitude`, up to `26` qubits in `1 GiB`) delivers full double precision (`~1e-15` single-amplitude accuracy, `~1e-12` across deep circuits). Optional `"float32"` (`8 B/amplitude`) cuts memory in half (up to `27` qubits in `1 GiB` with `maxQubits: 27`) and unlocks WebGPU compute & 2-complex `f32x4` SIMD kernels (~6–7 decimal digits). |
 | **Zero-Amplitude Sampling Guard** | Both `measureAll()` and `measureAllMultishot()` ignore destructive interference residuals (`p <= 1e-26`), ensuring impossible basis states cannot be sampled even if `rng() === 0`. |
 | **Deterministic Seeding** | Passing `options.seed` to `run()`, `runAsync()`, `setEngineOptions()`, or `measureAllMultishot()` configures a deterministic Mulberry32 PRNG for repeatable measurements and histograms. |
 | **Clean Collapse / Reset** | `resetQubit()` and inline `measure`/`reset` operations project and renormalize the typed buffer in place and invalidate stale `collapsed` and `prob` caches automatically. |
@@ -1282,7 +1287,7 @@ Every simulator failure throws a subclass of `QuantumSimulatorError` (exported d
 | :--- | :--- | :--- | :--- |
 | `ValidationError` | `ERR_VALIDATION` | `Gate "cx" expects 2 wire(s), got 1.` | Wrong gate arity, negative/duplicate wires, invalid `shots` (`< 1`), invalid `precision`, invalid `backend`, malformed QASM/IonQ/Qobj/Quil/Raw inputs (unless `errorCallback` is provided). |
 | `UnsupportedOperationError` | `ERR_UNSUPPORTED_OPERATION` | `QASM line 1:48: Unknown or unsupported gate "magic".` | Running a gate never registered in `basicGates`/`customGates`, `opaque` QASM declarations, or unknown gates during parsing without `errorCallback`. |
-| `MemoryLimitError` | `ERR_MEMORY_LIMIT` | `Requested 60 qubits exceeds practical classical statevector memory limits.` | Qubit count exceeds `maxQubits` (default `27`), `maxMemoryBytes`, or 32-bit WASM ceiling (`2 GiB`). Lower qubits, adjust `setEngineOptions({ maxQubits, maxMemoryBytes })`, or run with `backend: "js"` for `>= 28` qubits if host RAM permits. |
+| `MemoryLimitError` | `ERR_MEMORY_LIMIT` | `Requested 60 qubits exceeds practical classical statevector memory limits.` | Qubit count exceeds `maxQubits` (default `26`), `maxMemoryBytes`, or 32-bit WASM ceiling (`2 GiB`). Lower qubits, adjust `setEngineOptions({ maxQubits, maxMemoryBytes, precision: "float32" })`, or run with `backend: "js"` for `>= 28` qubits if host RAM permits. |
 | `NumericalValidationError` | `ERR_NUMERICAL_VALIDATION` | `Invalid initialState norm (0). Statevector must be normalized.` | `NaN`/`Infinity` amplitude or zero-norm state passed to `initialState` / encountered at measurement. Ensure statevectors are finite and normalized. |
 | `ExecutionTimeoutError` | `ERR_EXECUTION_TIMEOUT` | `Circuit execution aborted by AbortSignal.` | `timeoutMs` elapsed or `AbortController.abort()` triggered on `signal`. Increase `timeoutMs` or split work. |
 | `CapabilityError` | `ERR_CAPABILITY` | `WebGPU is not available in this runtime.` | Explicitly pinned `backend: "wasm-threads"` / `"webgpu"` in synchronous `run()`, without `runAsync()`, or on a host lacking `SharedArrayBuffer` (COOP/COEP headers missing) / `navigator.gpu`. Leave `backend: "auto"` to allow graceful fallback. |

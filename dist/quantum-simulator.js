@@ -152,6 +152,45 @@ class ComplexValue {
     return new ComplexValue(this.re, this.im);
   }
 
+  add(other) {
+    return toComplex(complexAdd(this, other));
+  }
+
+  sub(other) {
+    return toComplex(complexSub(this, other));
+  }
+
+  mul(other) {
+    return toComplex(complexMul(this, other));
+  }
+
+  div(other) {
+    return toComplex(complexDiv(this, other));
+  }
+
+  neg() {
+    return new ComplexValue(-this.re, -this.im);
+  }
+
+  inverse() {
+    return toComplex(complexDiv(1, this));
+  }
+
+  sqrt() {
+    return toComplex(complexSqrt(this));
+  }
+
+  toPolar() {
+    return { r: this.abs(), phi: this.arg() };
+  }
+
+  equals(other) {
+    if (other === null || other === undefined) return false;
+    if (typeof other === "number") return this.re === other && this.im === 0;
+    if (isComplexValue(other)) return this.re === other.re && this.im === other.im;
+    return false;
+  }
+
   toString() {
     const r = this.re;
     const i = this.im;
@@ -2329,9 +2368,14 @@ function compileCircuitToIR(circuit, options = {}) {
     // Fast path for auto-generated multi-controlled gates (`mcx_*` / `mcu1_*`) when unmodified
     const customDef = customGates[gateName];
     if (!basicGates[gateName] && customDef) {
-      if (customDef._fastMCInfo && customDef._fastMCInfo.kind === "mcx") {
+      if (customDef._fastMCInfo && (customDef._fastMCInfo.kind === "mcx" || customDef._fastMCInfo.kind === "mcu1")) {
         const info = customDef._fastMCInfo;
-        const mapW = (w) => (reverseBitOrder ? (numQubits - 1) - w : w);
+        const mapW = (w) => {
+          if (!Number.isInteger(w) || w < 0 || w >= numQubits) {
+            throw new ValidationError(`Invalid qubit index ${w} for "${gateName}" in ${numQubits}-qubit circuit.`);
+          }
+          return reverseBitOrder ? (numQubits - 1) - w : w;
+        };
         const ctrls = [];
         let onesMask = 0;
         for (let i = 0; i < info.ctrlPolarity.length; i++) {
@@ -2340,19 +2384,40 @@ function compileCircuitToIR(circuit, options = {}) {
           if (info.ctrlPolarity[i]) onesMask |= (1 << mw);
         }
         const tgt = mapW(wires[wires.length - 1]);
-        const op = {
-          kind: "mcx",
-          ctrls,
-          tgt,
-          allQubits: ctrls.concat([tgt]),
-          onesMask,
-          ctrlValMask: info.ctrlMask,
-          qubits: ctrls.concat([tgt]),
-          condition: cond,
-          col: topLevel ? col : -1,
-          wire: topLevel ? wire : -1
-        };
-        ops.push(op);
+        const allQubits = ctrls.concat([tgt]);
+        if (info.kind === "mcx") {
+          ops.push({
+            kind: "mcx",
+            ctrls,
+            tgt,
+            allQubits,
+            onesMask,
+            ctrlValMask: info.ctrlMask,
+            qubits: allQubits,
+            condition: cond,
+            col: topLevel ? col : -1,
+            wire: topLevel ? wire : -1
+          });
+        } else {
+          const customVars = { ...globalVars, ...paramScope };
+          const pObj = (gateOptions && gateOptions.params) || {};
+          const rawLam = pObj.lambda !== undefined ? pObj.lambda : (Array.isArray(pObj) ? pObj[0] : 0);
+          const lamStr = typeof rawLam === "string" ? substituteParamsInExpr(rawLam, paramScope) : rawLam;
+          const lam = evalMathString(lamStr ?? 0, customVars);
+          ops.push({
+            kind: "cu2x2",
+            ctrls,
+            tgt,
+            allQubits,
+            onesMask,
+            ctrlValMask: info.ctrlMask,
+            qubits: allQubits,
+            mat: new Float64Array([1, 0, 0, 0, 0, 0, Math.cos(lam), Math.sin(lam)]),
+            condition: cond,
+            col: topLevel ? col : -1,
+            wire: topLevel ? wire : -1
+          });
+        }
         return;
       }
 
@@ -2721,10 +2786,10 @@ const WASM_HEADER_BYTES = 32768; // Reserve 32 KiB header for matrices, expanded
  * Compute required memory in bytes for a statevector of `numQubits` at `precision`.
  * Uses floating-point powers of 2 so n >= 30 never overflows 32-bit bitshifts.
  * @param {number} numQubits
- * @param {"float32"|"float64"} [precision="float32"]
+ * @param {"float32"|"float64"} [precision="float64"]
  * @returns {{ numAmplitudes: number, bytesPerAmplitude: number, totalBytes: number }}
  */
-function estimateStatevectorMemory(numQubits, precision = "float32") {
+function estimateStatevectorMemory(numQubits, precision = "float64") {
   if (!Number.isInteger(numQubits) || numQubits < 0) {
     throw new ValidationError(`Invalid qubit count: ${numQubits}. Expected non-negative integer.`);
   }
@@ -2755,7 +2820,7 @@ class StateBuffer {
   constructor() {
     this.numQubits = 0;
     this.numAmplitudes = 0;
-    this.precision = "float32";
+    this.precision = "float64";
     this.storageType = "none"; // "arraybuffer" | "wasm" | "wasm-shared"
     this.wasmMemory = null;
     this.dataOffsetBytes = 0;
@@ -2767,15 +2832,15 @@ class StateBuffer {
    * Ensure the buffer holds at least `numQubits` amplitudes of `precision` using `mode`.
    * Reuses existing underlying storage whenever compatible and large enough.
    * @param {number} numQubits
-   * @param {"float32"|"float64"} [precision="float32"]
+   * @param {"float32"|"float64"} [precision="float64"]
    * @param {"arraybuffer"|"wasm"|"wasm-shared"} [mode="arraybuffer"]
    * @param {object} [limits]
    */
-  allocate(numQubits, precision = "float32", mode = "arraybuffer", limits = {}) {
+  allocate(numQubits, precision = "float64", mode = "arraybuffer", limits = {}) {
     const est = estimateStatevectorMemory(numQubits, precision);
     const caps = detectCapabilities();
 
-    const maxQubits = typeof limits.maxQubits === "number" ? limits.maxQubits : 27;
+    const maxQubits = typeof limits.maxQubits === "number" ? limits.maxQubits : 26;
     if (numQubits > maxQubits) {
       throw new MemoryLimitError(
         `Circuit requires ${numQubits} qubits (${formatBytes(est.totalBytes)}), exceeding configured maxQubits=${maxQubits}.`,
@@ -3452,7 +3517,7 @@ function applyMCX(buf, numQubits, ctrls, tgt, ctrlValMask = -1) {
 /**
  * Multi-controlled arbitrary 1-qubit 2x2 unitary.
  */
-function applyControlled1Q(buf, numQubits, ctrls, tgt, m) {
+function applyControlled1Q(buf, numQubits, ctrls, tgt, m, ctrlValMask = -1) {
   const u00r = m[0], u00i = m[1], u01r = m[2], u01i = m[3];
   const u10r = m[4], u10i = m[5], u11r = m[6], u11i = m[7];
 
@@ -3460,7 +3525,9 @@ function applyControlled1Q(buf, numQubits, ctrls, tgt, m) {
   const sorted = sortAscCopy(all);
   let onesMask = 0;
   for (let i = 0; i < ctrls.length; i++) {
-    onesMask |= 1 << ctrls[i];
+    if (ctrlValMask < 0 || (ctrlValMask & (1 << i))) {
+      onesMask |= 1 << ctrls[i];
+    }
   }
   const tMask = 1 << tgt;
   const subCount = 1 << (numQubits - all.length);
@@ -4170,7 +4237,7 @@ class WasmExecutor {
       }
       case "mcx": {
         const fn = isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32;
-        if (fn && op.allQubits.length <= 16) {
+        if (fn && op.allQubits.length <= 30) {
           this._writeSorted(op.allQubits);
           fn(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
           return;
@@ -4179,7 +4246,7 @@ class WasmExecutor {
       }
       case "cu2x2": {
         const fn = isF64 ? ex.apply_controlled_u2x2_f64 : ex.apply_controlled_u2x2_f32;
-        if (fn && op.allQubits.length <= 16) {
+        if (fn && op.allQubits.length <= 30) {
           this.hdrF64.set(op.mat, 0);
           this._writeSorted(op.allQubits);
           fn(dataPtr, op.allQubits.length, op.onesMask, 1 << op.tgt, 0, 1 << (n - op.allQubits.length));
@@ -4302,7 +4369,7 @@ function applyOpOnViewJS(op, view, numQubits) {
     case "ccx": jsKernels.applyCCX(view, numQubits, op.c0, op.c1, op.tgt); return;
     case "cswap": jsKernels.applyCSwap(view, numQubits, op.ctrl, op.q0, op.q1); return;
     case "mcx": jsKernels.applyMCX(view, numQubits, op.ctrls, op.tgt, op.ctrlValMask); return;
-    case "cu2x2": jsKernels.applyControlled1Q(view, numQubits, op.ctrls, op.tgt, op.mat); return;
+    case "cu2x2": jsKernels.applyControlled1Q(view, numQubits, op.ctrls, op.tgt, op.mat, op.ctrlValMask); return;
     case "xx": jsKernels.applyXX(view, numQubits, op.q0, op.q1, op.c, op.s); return;
     case "yy": jsKernels.applyYY(view, numQubits, op.q0, op.q1, op.c, op.s); return;
     case "zz": jsKernels.applyZZ(view, numQubits, op.q0, op.q1, op.c, op.s); return;
@@ -4920,7 +4987,7 @@ const VALID_BACKENDS = Object.freeze([
  * @param {number} params.numQubits
  * @param {number} params.opCount
  * @param {boolean} params.isAsync
- * @param {"float32"|"float64"} [params.precision="float32"]
+ * @param {"float32"|"float64"} [params.precision="float64"]
  * @param {string} [params.requestedBackend="auto"]
  * @param {number} [params.parallelThreshold=16]
  * @param {boolean} [params.hasWorkerPool=false]
@@ -4931,7 +4998,7 @@ function selectBackend({
   numQubits,
   opCount = 0,
   isAsync = false,
-  precision = "float32",
+  precision = "float64",
   requestedBackend = "auto",
   parallelThreshold = 16,
   hasWorkerPool = false,
@@ -5285,18 +5352,109 @@ function partialTrace1Q(view, numQubits, qubit, reverseBitOrder = false) {
 
 /**
  * Compute Bloch sphere angles & Cartesian coordinates for every qubit,
- * matching QuantumCircuit.angles() rounding and coordinate conventions.
+ * using cache-tiled single-pass reduction for low wires and sequential streaming for high wires.
+ * Clamps maximally mixed qubits (radius < 1e-14) deterministically to theta = 0, phi = 0.
  */
 function computeBlochAngles(view, numQubits, reverseBitOrder = false) {
+  if (numQubits <= 0) return [];
+  const N = Math.pow(2, numQubits);
+  const r11 = new Float64Array(numQubits);
+  const r01r = new Float64Array(numQubits);
+  const r01i = new Float64Array(numQubits);
+  let totalNorm2 = 0;
+
+  // Cache-tiled single pass for marginal probabilities + off-diagonal coherences on low wires (qPos <= 11)
+  const TILE_BITS = Math.min(numQubits, 12);
+  const TILE_SIZE = 1 << TILE_BITS;
+
+  for (let tileBase = 0; tileBase < N; tileBase += TILE_SIZE) {
+    const tileEnd = Math.min(N, tileBase + TILE_SIZE);
+    for (let i = tileBase; i < tileEnd; i++) {
+      const pIdx = i * 2;
+      const r = view[pIdx];
+      const im = view[pIdx + 1];
+      if (r === 0 && im === 0) continue;
+      const p = r * r + im * im;
+      totalNorm2 += p;
+      if (i < 0x80000000) {
+        let bits = i;
+        while (bits) {
+          const lsb = bits & -bits;
+          const bitPos = 31 - Math.clz32(lsb);
+          r11[bitPos] += p;
+          bits ^= lsb;
+        }
+      } else {
+        for (let bitPos = 0; bitPos < numQubits; bitPos++) {
+          if (Math.floor(i / Math.pow(2, bitPos)) % 2 === 1) {
+            r11[bitPos] += p;
+          }
+        }
+      }
+    }
+
+    for (let qPos = 0; qPos < TILE_BITS; qPos++) {
+      const stride = 1 << qPos;
+      const step = stride << 1;
+      let accR = 0;
+      let accI = 0;
+      for (let base = tileBase; base < tileEnd; base += step) {
+        const end = base + stride;
+        for (let j = base; j < end; j++) {
+          const p0 = j * 2;
+          const p1 = (j + stride) * 2;
+          const r0 = view[p0];
+          const i0 = view[p0 + 1];
+          const r1 = view[p1];
+          const i1 = view[p1 + 1];
+          if ((r0 !== 0 || i0 !== 0) && (r1 !== 0 || i1 !== 0)) {
+            accR += r0 * r1 + i0 * i1;
+            accI += i0 * r1 - r0 * i1;
+          }
+        }
+      }
+      r01r[qPos] += accR;
+      r01i[qPos] += accI;
+    }
+  }
+
+  // Sequential streaming pass for high wires (qPos >= 12)
+  for (let qPos = TILE_BITS; qPos < numQubits; qPos++) {
+    const stride = Math.pow(2, qPos);
+    const step = stride * 2;
+    let accR = 0;
+    let accI = 0;
+    for (let base = 0; base < N; base += step) {
+      const end = base + stride;
+      for (let j = base; j < end; j++) {
+        const p0 = j * 2;
+        const p1 = (j + stride) * 2;
+        const r0 = view[p0];
+        const i0 = view[p0 + 1];
+        const r1 = view[p1];
+        const i1 = view[p1 + 1];
+        if ((r0 !== 0 || i0 !== 0) && (r1 !== 0 || i1 !== 0)) {
+          accR += r0 * r1 + i0 * i1;
+          accI += i0 * r1 - r0 * i1;
+        }
+      }
+    }
+    r01r[qPos] = accR;
+    r01i[qPos] = accI;
+  }
+
   const result = new Array(numQubits);
   for (let wire = 0; wire < numQubits; wire++) {
-    const trace = partialTrace1Q(view, numQubits, wire, reverseBitOrder);
-    const x = trace[0][1].re + trace[1][0].re;
-    const y = trace[1][0].im - trace[0][1].im;
-    const z = trace[0][0].re - trace[1][1].re;
+    const qPos = reverseBitOrder ? (numQubits - 1) - wire : wire;
+    const rho11 = r11[qPos];
+    const rho00 = totalNorm2 - rho11;
+    const x = 2 * r01r[qPos];
+    const y = -2 * r01i[qPos];
+    const z = rho00 - rho11;
     const radius = Math.sqrt(x * x + y * y + z * z);
-    const theta = Math.max(0, Math.PI / 2 - Math.atan2(z, Math.sqrt(y * y + x * x)));
-    const phi = Math.atan2(y, x);
+    const isMixed = radius < 1e-14;
+    const theta = isMixed ? 0 : Math.max(0, Math.PI / 2 - Math.atan2(z, Math.sqrt(y * y + x * x)));
+    const phi = isMixed ? 0 : Math.atan2(y, x);
     result[wire] = {
       theta: roundFloat(theta, 12),
       phi: roundFloat(phi, 12),
@@ -5311,6 +5469,103 @@ function computeBlochAngles(view, numQubits, reverseBitOrder = false) {
   return result;
 }
 
+/**
+ * Extract the top `limit` highest-probability non-zero basis states in a single O(2^n log K) pass
+ * without allocating 2^n JS objects.
+ * @param {Float64Array|Float32Array} view
+ * @param {number} numQubits
+ * @param {number} [limit=1024]
+ * @param {boolean} [reverseBitOrder=false]
+ */
+function computeTopStates(view, numQubits, limit = 1024, reverseBitOrder = false) {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new ValidationError(`Invalid topStates limit: ${limit}. Expected positive integer.`);
+  }
+  const N = Math.pow(2, numQubits);
+  const K = Math.min(limit, N);
+  const heapP = new Float64Array(K);
+  const heapIdx = new Float64Array(K);
+  let heapLen = 0;
+
+  const siftUp = (pos) => {
+    const p = heapP[pos];
+    const idx = heapIdx[pos];
+    while (pos > 0) {
+      const parent = (pos - 1) >> 1;
+      if (heapP[parent] <= p) break;
+      heapP[pos] = heapP[parent];
+      heapIdx[pos] = heapIdx[parent];
+      pos = parent;
+    }
+    heapP[pos] = p;
+    heapIdx[pos] = idx;
+  };
+
+  const siftDown = (pos) => {
+    const p = heapP[pos];
+    const idx = heapIdx[pos];
+    const half = heapLen >> 1;
+    while (pos < half) {
+      let child = (pos << 1) + 1;
+      const right = child + 1;
+      if (right < heapLen && heapP[right] < heapP[child]) child = right;
+      if (p <= heapP[child]) break;
+      heapP[pos] = heapP[child];
+      heapIdx[pos] = heapIdx[child];
+      pos = child;
+    }
+    heapP[pos] = p;
+    heapIdx[pos] = idx;
+  };
+
+  const revMask = (idx) => {
+    let out = 0;
+    for (let b = 0; b < numQubits; b++) {
+      if (idx & (1 << b)) out |= (1 << (numQubits - 1 - b));
+    }
+    return out;
+  };
+
+  for (let i = 0; i < N; i++) {
+    const pIdx = i * 2;
+    const r = view[pIdx];
+    const im = view[pIdx + 1];
+    if (r === 0 && im === 0) continue;
+    const p = r * r + im * im;
+    if (p === 0) continue;
+    if (heapLen < K) {
+      heapP[heapLen] = p;
+      heapIdx[heapLen] = i;
+      siftUp(heapLen++);
+    } else if (p > heapP[0]) {
+      heapP[0] = p;
+      heapIdx[0] = i;
+      siftDown(0);
+    }
+  }
+
+  const out = new Array(heapLen);
+  for (let j = 0; j < heapLen; j++) {
+    const rawIdx = heapIdx[j];
+    const displayIdx = reverseBitOrder ? revMask(rawIdx) : rawIdx;
+    const re = roundFloat(view[rawIdx * 2], 14);
+    const im = roundFloat(view[rawIdx * 2 + 1], 14);
+    const p = heapP[j];
+    out[j] = {
+      index: displayIdx,
+      indexBinStr: displayIdx.toString(2).padStart(numQubits, "0"),
+      re,
+      im,
+      amplitude: new ComplexValue(re, im),
+      probability: p,
+      chance: p * 100,
+      phase: Math.atan2(im, re)
+    };
+  }
+  out.sort((a, b) => b.probability - a.probability || a.index - b.index);
+  return out;
+}
+
 exports.createRng = createRng;
 exports.computeMarginalProbabilities = computeMarginalProbabilities;
 exports.sampleSingleOutcomeIndex = sampleSingleOutcomeIndex;
@@ -5318,6 +5573,7 @@ exports.basisIndexToBitArray = basisIndexToBitArray;
 exports.sampleMultishotHistogram = sampleMultishotHistogram;
 exports.partialTrace1Q = partialTrace1Q;
 exports.computeBlochAngles = computeBlochAngles;
+exports.computeTopStates = computeTopStates;
 
 },
 "compat/state-proxy.js": function(exports, __req) {
@@ -5628,7 +5884,9 @@ function importQASM(circuit, input, errorCallback, compatibilityMode = false) {
   const consume = () => tokens[pos++] || null;
 
   const addError = (msg, tok) => {
-    errors.push({ msg, line: tok ? tok.line : 0, col: tok ? tok.col : 0 });
+    const fallback = tokens.length ? tokens[tokens.length - 1] : null;
+    const tRef = tok || fallback;
+    errors.push({ msg, line: tRef ? tRef.line : 1, col: tRef ? tRef.col : 1 });
   };
 
   const expectOp = (val) => {
@@ -15875,7 +16133,8 @@ const {
   basisIndexToBitArray,
   sampleMultishotHistogram,
   partialTrace1Q,
-  computeBlochAngles
+  computeBlochAngles,
+  computeTopStates
 } = __req("sampling/measurement.js");
 const {
   ComplexValue,
@@ -15986,8 +16245,8 @@ class QuantumCircuit {
     this._customStateDict = null;
     this._engineOptions = {
       backend: "auto",
-      precision: "float32",
-      maxQubits: 27,
+      precision: "float64",
+      maxQubits: 26,
       maxMemoryBytes: undefined,
       fusion: true,
       fusionThreshold: 10,
@@ -16001,7 +16260,7 @@ class QuantumCircuit {
 
   /**
    * Configure persistent simulation engine defaults on this circuit instance.
-   * Defaults: `{ backend: "auto", precision: "float32", maxQubits: 27, fusion: true, fusionThreshold: 10, fusionMaxQubits: 4, parallelThreshold: 16 }`.
+   * Defaults: `{ backend: "auto", precision: "float64", maxQubits: 26, fusion: true, fusionThreshold: 10, fusionMaxQubits: 4, parallelThreshold: 16 }`.
    * @param {object} [opts]
    * @returns {QuantumCircuit}
    */
@@ -16198,7 +16457,7 @@ class QuantumCircuit {
     this.resetState();
     // Defer huge buffers for >16 qubits until run(), or allocate lightweight small buffers immediately
     if (this.numQubits <= 16) {
-      this._ensureStateAllocated(this._engineOptions.precision || "float32", "arraybuffer");
+      this._ensureStateAllocated(this._engineOptions.precision || "float64", "arraybuffer");
       this._stateBuffer.initBasisState(0);
     } else if (this._stateBuffer.view && this._stateBuffer.numQubits === this.numQubits) {
       this._stateBuffer.initBasisState(0);
@@ -16209,7 +16468,7 @@ class QuantumCircuit {
   }
 
   _syncBufferReady(precision = null, storageMode = "arraybuffer") {
-    const resolvedPrecision = precision || (this._stateBuffer.view ? this._stateBuffer.precision : (this._engineOptions.precision || "float32"));
+    const resolvedPrecision = precision || (this._stateBuffer.view ? this._stateBuffer.precision : (this._engineOptions.precision || "float64"));
     const wasEmpty = !this._stateBuffer.view || this._stateBuffer.numQubits !== this.numQubits;
     if (wasEmpty) {
       this._ensureStateAllocated(resolvedPrecision, storageMode);
@@ -16845,7 +17104,7 @@ class QuantumCircuit {
       while (this.gates.length < this.numQubits) this.gates.push(new Array(this.numCols()).fill(null));
     }
     this.resetState();
-    const view = this._ensureStateAllocated(this._engineOptions.precision || "float32", "arraybuffer");
+    const view = this._ensureStateAllocated(this._engineOptions.precision || "float64", "arraybuffer");
     view.fill(0);
 
     for (let a3 = 0; a3 < n3; a3++) {
@@ -17068,7 +17327,7 @@ class QuantumCircuit {
       this._rng = createRng(this._engineOptions.seed);
     }
 
-    const precision = options.precision || this._engineOptions.precision || "float32";
+    const precision = options.precision || this._engineOptions.precision || "float64";
     const requestedBackend = options.backend || this._engineOptions.backend || "auto";
     const hasCallbacks = Boolean(options.onGate || options.onColumn);
 
@@ -17131,7 +17390,7 @@ class QuantumCircuit {
     }
 
     await refineHostCapabilitiesAsync();
-    const precision = options.precision || this._engineOptions.precision || "float32";
+    const precision = options.precision || this._engineOptions.precision || "float64";
     const requestedBackend = options.backend || this._engineOptions.backend || "auto";
     const hasCallbacks = Boolean(options.onGate || options.onColumn);
 
@@ -17466,7 +17725,7 @@ class QuantumCircuit {
       }
       const irOps = this._lastCompiledIR;
       const executor = this._lastExecutor || createSyncExecutor("js");
-      const precision = this._lastPrecision || this._engineOptions.precision || "float32";
+      const precision = this._lastPrecision || this._engineOptions.precision || "float64";
       const storageMode = this._lastStorageMode || "arraybuffer";
 
       for (let s = 0; s < shots; s++) {
@@ -17534,6 +17793,34 @@ class QuantumCircuit {
   angles() {
     const view = this._syncBufferReady(null, "arraybuffer");
     return computeBlochAngles(view, this.numQubits, this.reverseBitOrder);
+  }
+
+  /**
+   * Extract the top `limit` highest-probability non-zero basis states in a single O(2^n log K) pass.
+   * @param {number} [limit=1024]
+   * @param {boolean} [reverseBits]
+   */
+  topStates(limit = 1024, reverseBits) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    const rev = reverseBits !== undefined ? Boolean(reverseBits) : this.reverseBitOrder;
+    return computeTopStates(view, this.numQubits, limit, rev);
+  }
+
+  /**
+   * Single-call readout helper returning top basis states, per-qubit probabilities, and Bloch vectors.
+   * @param {object} [options]
+   * @param {number} [options.topK=1024]
+   * @param {boolean} [options.reverseBits]
+   */
+  getReadoutSummary(options = {}) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    const topK = options.topK ?? 1024;
+    const rev = options.reverseBits !== undefined ? Boolean(options.reverseBits) : this.reverseBitOrder;
+    const probabilities = computeMarginalProbabilities(view, this.numQubits, rev);
+    this.prob = probabilities;
+    const angles = computeBlochAngles(view, this.numQubits, rev);
+    const topStates = computeTopStates(view, this.numQubits, topK, rev);
+    return { topStates, probabilities, angles };
   }
 
   getBipartiteState(q1, q2) {
@@ -17788,7 +18075,21 @@ class QuantumCircuit {
           const custom = obj.customGates[gate.name];
           if (!custom) continue;
           const tmp = new QuantumCircuit();
-          tmp.load(custom);
+          if (custom._fastMCInfo && (!custom.gates?.[0]?.length)) {
+            const mcInfo = this.decodeMultiControlledGateName(gate.name);
+            const k = mcInfo ? mcInfo.numCtrlQubits : custom._fastMCInfo.ctrlPolarity.length;
+            if (k > 14) {
+              throw new MemoryLimitError(
+                `Refusing to decompose ${k}-controlled gate "${gate.name}" into 2^${k} elementary gates.`
+              );
+            }
+            const expanded = custom._fastMCInfo.kind === "mcu1"
+              ? this.MCU1Circuit(mcInfo ? mcInfo.ctrlQubits : custom._fastMCInfo.ctrlPolarity)
+              : this.MCXCircuit(mcInfo ? mcInfo.ctrlQubits : custom._fastMCInfo.ctrlPolarity);
+            tmp.load(expanded.save(true));
+          } else {
+            tmp.load(custom);
+          }
           if (tmp.params.length && gate.options?.params) {
             const gp = gate.options.params;
             for (let cc = 0; cc < (tmp.gates[0]?.length || 0); cc++) {
@@ -18332,10 +18633,23 @@ class QuantumCircuit {
 
   registerMCXGate(ctrlQubits) {
     const gateName = this.multiControlledGateName("mcx", ctrlQubits);
-    const saved = this.MCXCircuit(ctrlQubits).save(true);
     const mcInfo = this.decodeMultiControlledGateName(gateName);
     let ctrlMask = 0;
-    const ctrlPolarity = mcInfo.ctrlQubits.map((c, i) => { if (c) ctrlMask |= (1 << i); return Boolean(c); });
+    const ctrlPolarity = mcInfo.ctrlQubits.map((c, i) => {
+      if (c) ctrlMask += Math.pow(2, i);
+      return Boolean(c);
+    });
+    const numCtrlQubits = mcInfo.numCtrlQubits;
+    const saved = numCtrlQubits <= 8
+      ? this.MCXCircuit(ctrlQubits).save(true)
+      : {
+          numQubits: numCtrlQubits + 1,
+          params: [],
+          options: {},
+          gates: Array.from({ length: numCtrlQubits + 1 }, () => []),
+          customGates: {},
+          cregs: {}
+        };
     saved._fastMCInfo = { kind: "mcx", ctrlPolarity, ctrlMask };
     this.registerGate(gateName, saved);
     return gateName;
@@ -18343,7 +18657,25 @@ class QuantumCircuit {
 
   registerMCU1Gate(ctrlQubits) {
     const gateName = this.multiControlledGateName("mcu1", ctrlQubits);
-    this.registerGate(gateName, this.MCU1Circuit(ctrlQubits).save(true));
+    const mcInfo = this.decodeMultiControlledGateName(gateName);
+    let ctrlMask = 0;
+    const ctrlPolarity = mcInfo.ctrlQubits.map((c, i) => {
+      if (c) ctrlMask += Math.pow(2, i);
+      return Boolean(c);
+    });
+    const numCtrlQubits = mcInfo.numCtrlQubits;
+    const saved = numCtrlQubits <= 8
+      ? this.MCU1Circuit(ctrlQubits).save(true)
+      : {
+          numQubits: numCtrlQubits + 1,
+          params: ["lambda"],
+          options: {},
+          gates: Array.from({ length: numCtrlQubits + 1 }, () => []),
+          customGates: {},
+          cregs: {}
+        };
+    saved._fastMCInfo = { kind: "mcu1", ctrlPolarity, ctrlMask };
+    this.registerGate(gateName, saved);
     return gateName;
   }
 
@@ -18634,7 +18966,7 @@ const PARALLEL_KINDS = new Set([
 function canRunInWasmWorker(op, numQubits, _precision) {
   if (op.kind === "nop" || op.kind === "barrier") return true;
   if (!PARALLEL_KINDS.has(op.kind)) return false;
-  if ((op.kind === "mcx" || op.kind === "cu2x2") && op.allQubits.length > 16) return false;
+  if ((op.kind === "mcx" || op.kind === "cu2x2") && op.allQubits.length > 30) return false;
   if ((op.kind === "ccx" || op.kind === "cswap") && numQubits < 3) return false;
   if (op.kind === "diagn" && op.qubits.length > 5) return false;
   if (op.kind === "matn" && op.qubits.length > 4) return false;

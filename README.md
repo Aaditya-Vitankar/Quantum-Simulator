@@ -12,7 +12,7 @@ A standalone, zero-dependency, browser-native **Quantum Statevector Simulator** 
   - `wasm` & `wasm-simd` — precompiled WebAssembly linear memory + `f64x2`/`f32x4` SIMD kernels.
   - `wasm-threads` — `SharedArrayBuffer` Web Workers / Node `worker_threads` parallel execution (`runAsync()`).
   - `webgpu` — WGSL GPU compute shaders for large `float32` circuits (`runAsync()`).
-- **Memory & Precision Controls:** `float32` (`8 B/amplitude`, default, up to `27` qubits in `1 GiB`) or `float64` (`16 B/amplitude`), host memory probing, aligned pooling via `StateBuffer`, explicit `.dispose()`, and typed `MemoryLimitError` guards.
+- **Memory & Precision Controls:** `float64` (`16 B/amplitude`, default, up to `26` qubits in `1 GiB`) or optional `float32` (`8 B/amplitude`, enabling WebGPU & up to `27+` qubits), host memory probing, aligned pooling via `StateBuffer`, explicit `.dispose()`, and typed `MemoryLimitError` guards.
 - **Typed Strict Error Handling:** Zero silent failures — throws `ValidationError`, `UnsupportedOperationError`, `MemoryLimitError`, `NumericalValidationError`, `ExecutionTimeoutError`, or `CapabilityError` (with optional `errorCallback` collection on circuit importers).
 
 ---
@@ -72,7 +72,7 @@ console.log(qc.stateAsString(true));
   qc.appendGate("h", 0);
   for (let i = 0; i < 15; i++) qc.appendGate("cx", [i, i + 1]);
 
-  await qc.runAsync(null, { backend: "auto", precision: "float32" });
+  await qc.runAsync(null, { backend: "auto", precision: "float64" });
   console.log(qc.stats);
   qc.dispose();
 </script>

@@ -18,7 +18,8 @@ import {
   basisIndexToBitArray,
   sampleMultishotHistogram,
   partialTrace1Q,
-  computeBlochAngles
+  computeBlochAngles,
+  computeTopStates
 } from "../sampling/measurement.js";
 import {
   ComplexValue,
@@ -129,8 +130,8 @@ export class QuantumCircuit {
     this._customStateDict = null;
     this._engineOptions = {
       backend: "auto",
-      precision: "float32",
-      maxQubits: 27,
+      precision: "float64",
+      maxQubits: 26,
       maxMemoryBytes: undefined,
       fusion: true,
       fusionThreshold: 10,
@@ -144,7 +145,7 @@ export class QuantumCircuit {
 
   /**
    * Configure persistent simulation engine defaults on this circuit instance.
-   * Defaults: `{ backend: "auto", precision: "float32", maxQubits: 27, fusion: true, fusionThreshold: 10, fusionMaxQubits: 4, parallelThreshold: 16 }`.
+   * Defaults: `{ backend: "auto", precision: "float64", maxQubits: 26, fusion: true, fusionThreshold: 10, fusionMaxQubits: 4, parallelThreshold: 16 }`.
    * @param {object} [opts]
    * @returns {QuantumCircuit}
    */
@@ -341,7 +342,7 @@ export class QuantumCircuit {
     this.resetState();
     // Defer huge buffers for >16 qubits until run(), or allocate lightweight small buffers immediately
     if (this.numQubits <= 16) {
-      this._ensureStateAllocated(this._engineOptions.precision || "float32", "arraybuffer");
+      this._ensureStateAllocated(this._engineOptions.precision || "float64", "arraybuffer");
       this._stateBuffer.initBasisState(0);
     } else if (this._stateBuffer.view && this._stateBuffer.numQubits === this.numQubits) {
       this._stateBuffer.initBasisState(0);
@@ -352,7 +353,7 @@ export class QuantumCircuit {
   }
 
   _syncBufferReady(precision = null, storageMode = "arraybuffer") {
-    const resolvedPrecision = precision || (this._stateBuffer.view ? this._stateBuffer.precision : (this._engineOptions.precision || "float32"));
+    const resolvedPrecision = precision || (this._stateBuffer.view ? this._stateBuffer.precision : (this._engineOptions.precision || "float64"));
     const wasEmpty = !this._stateBuffer.view || this._stateBuffer.numQubits !== this.numQubits;
     if (wasEmpty) {
       this._ensureStateAllocated(resolvedPrecision, storageMode);
@@ -988,7 +989,7 @@ export class QuantumCircuit {
       while (this.gates.length < this.numQubits) this.gates.push(new Array(this.numCols()).fill(null));
     }
     this.resetState();
-    const view = this._ensureStateAllocated(this._engineOptions.precision || "float32", "arraybuffer");
+    const view = this._ensureStateAllocated(this._engineOptions.precision || "float64", "arraybuffer");
     view.fill(0);
 
     for (let a3 = 0; a3 < n3; a3++) {
@@ -1211,7 +1212,7 @@ export class QuantumCircuit {
       this._rng = createRng(this._engineOptions.seed);
     }
 
-    const precision = options.precision || this._engineOptions.precision || "float32";
+    const precision = options.precision || this._engineOptions.precision || "float64";
     const requestedBackend = options.backend || this._engineOptions.backend || "auto";
     const hasCallbacks = Boolean(options.onGate || options.onColumn);
 
@@ -1274,7 +1275,7 @@ export class QuantumCircuit {
     }
 
     await refineHostCapabilitiesAsync();
-    const precision = options.precision || this._engineOptions.precision || "float32";
+    const precision = options.precision || this._engineOptions.precision || "float64";
     const requestedBackend = options.backend || this._engineOptions.backend || "auto";
     const hasCallbacks = Boolean(options.onGate || options.onColumn);
 
@@ -1609,7 +1610,7 @@ export class QuantumCircuit {
       }
       const irOps = this._lastCompiledIR;
       const executor = this._lastExecutor || createSyncExecutor("js");
-      const precision = this._lastPrecision || this._engineOptions.precision || "float32";
+      const precision = this._lastPrecision || this._engineOptions.precision || "float64";
       const storageMode = this._lastStorageMode || "arraybuffer";
 
       for (let s = 0; s < shots; s++) {
@@ -1677,6 +1678,34 @@ export class QuantumCircuit {
   angles() {
     const view = this._syncBufferReady(null, "arraybuffer");
     return computeBlochAngles(view, this.numQubits, this.reverseBitOrder);
+  }
+
+  /**
+   * Extract the top `limit` highest-probability non-zero basis states in a single O(2^n log K) pass.
+   * @param {number} [limit=1024]
+   * @param {boolean} [reverseBits]
+   */
+  topStates(limit = 1024, reverseBits) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    const rev = reverseBits !== undefined ? Boolean(reverseBits) : this.reverseBitOrder;
+    return computeTopStates(view, this.numQubits, limit, rev);
+  }
+
+  /**
+   * Single-call readout helper returning top basis states, per-qubit probabilities, and Bloch vectors.
+   * @param {object} [options]
+   * @param {number} [options.topK=1024]
+   * @param {boolean} [options.reverseBits]
+   */
+  getReadoutSummary(options = {}) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    const topK = options.topK ?? 1024;
+    const rev = options.reverseBits !== undefined ? Boolean(options.reverseBits) : this.reverseBitOrder;
+    const probabilities = computeMarginalProbabilities(view, this.numQubits, rev);
+    this.prob = probabilities;
+    const angles = computeBlochAngles(view, this.numQubits, rev);
+    const topStates = computeTopStates(view, this.numQubits, topK, rev);
+    return { topStates, probabilities, angles };
   }
 
   getBipartiteState(q1, q2) {
@@ -1931,7 +1960,21 @@ export class QuantumCircuit {
           const custom = obj.customGates[gate.name];
           if (!custom) continue;
           const tmp = new QuantumCircuit();
-          tmp.load(custom);
+          if (custom._fastMCInfo && (!custom.gates?.[0]?.length)) {
+            const mcInfo = this.decodeMultiControlledGateName(gate.name);
+            const k = mcInfo ? mcInfo.numCtrlQubits : custom._fastMCInfo.ctrlPolarity.length;
+            if (k > 14) {
+              throw new MemoryLimitError(
+                `Refusing to decompose ${k}-controlled gate "${gate.name}" into 2^${k} elementary gates.`
+              );
+            }
+            const expanded = custom._fastMCInfo.kind === "mcu1"
+              ? this.MCU1Circuit(mcInfo ? mcInfo.ctrlQubits : custom._fastMCInfo.ctrlPolarity)
+              : this.MCXCircuit(mcInfo ? mcInfo.ctrlQubits : custom._fastMCInfo.ctrlPolarity);
+            tmp.load(expanded.save(true));
+          } else {
+            tmp.load(custom);
+          }
           if (tmp.params.length && gate.options?.params) {
             const gp = gate.options.params;
             for (let cc = 0; cc < (tmp.gates[0]?.length || 0); cc++) {
@@ -2475,10 +2518,23 @@ export class QuantumCircuit {
 
   registerMCXGate(ctrlQubits) {
     const gateName = this.multiControlledGateName("mcx", ctrlQubits);
-    const saved = this.MCXCircuit(ctrlQubits).save(true);
     const mcInfo = this.decodeMultiControlledGateName(gateName);
     let ctrlMask = 0;
-    const ctrlPolarity = mcInfo.ctrlQubits.map((c, i) => { if (c) ctrlMask |= (1 << i); return Boolean(c); });
+    const ctrlPolarity = mcInfo.ctrlQubits.map((c, i) => {
+      if (c) ctrlMask += Math.pow(2, i);
+      return Boolean(c);
+    });
+    const numCtrlQubits = mcInfo.numCtrlQubits;
+    const saved = numCtrlQubits <= 8
+      ? this.MCXCircuit(ctrlQubits).save(true)
+      : {
+          numQubits: numCtrlQubits + 1,
+          params: [],
+          options: {},
+          gates: Array.from({ length: numCtrlQubits + 1 }, () => []),
+          customGates: {},
+          cregs: {}
+        };
     saved._fastMCInfo = { kind: "mcx", ctrlPolarity, ctrlMask };
     this.registerGate(gateName, saved);
     return gateName;
@@ -2486,7 +2542,25 @@ export class QuantumCircuit {
 
   registerMCU1Gate(ctrlQubits) {
     const gateName = this.multiControlledGateName("mcu1", ctrlQubits);
-    this.registerGate(gateName, this.MCU1Circuit(ctrlQubits).save(true));
+    const mcInfo = this.decodeMultiControlledGateName(gateName);
+    let ctrlMask = 0;
+    const ctrlPolarity = mcInfo.ctrlQubits.map((c, i) => {
+      if (c) ctrlMask += Math.pow(2, i);
+      return Boolean(c);
+    });
+    const numCtrlQubits = mcInfo.numCtrlQubits;
+    const saved = numCtrlQubits <= 8
+      ? this.MCU1Circuit(ctrlQubits).save(true)
+      : {
+          numQubits: numCtrlQubits + 1,
+          params: ["lambda"],
+          options: {},
+          gates: Array.from({ length: numCtrlQubits + 1 }, () => []),
+          customGates: {},
+          cregs: {}
+        };
+    saved._fastMCInfo = { kind: "mcu1", ctrlPolarity, ctrlMask };
+    this.registerGate(gateName, saved);
     return gateName;
   }
 

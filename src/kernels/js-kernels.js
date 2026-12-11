@@ -520,7 +520,7 @@ export function applyMCX(buf, numQubits, ctrls, tgt, ctrlValMask = -1) {
 /**
  * Multi-controlled arbitrary 1-qubit 2x2 unitary.
  */
-export function applyControlled1Q(buf, numQubits, ctrls, tgt, m) {
+export function applyControlled1Q(buf, numQubits, ctrls, tgt, m, ctrlValMask = -1) {
   const u00r = m[0], u00i = m[1], u01r = m[2], u01i = m[3];
   const u10r = m[4], u10i = m[5], u11r = m[6], u11i = m[7];
 
@@ -528,7 +528,9 @@ export function applyControlled1Q(buf, numQubits, ctrls, tgt, m) {
   const sorted = sortAscCopy(all);
   let onesMask = 0;
   for (let i = 0; i < ctrls.length; i++) {
-    onesMask |= 1 << ctrls[i];
+    if (ctrlValMask < 0 || (ctrlValMask & (1 << i))) {
+      onesMask |= 1 << ctrls[i];
+    }
   }
   const tMask = 1 << tgt;
   const subCount = 1 << (numQubits - all.length);

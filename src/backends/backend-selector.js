@@ -23,7 +23,7 @@ export const VALID_BACKENDS = Object.freeze([
  * @param {number} params.numQubits
  * @param {number} params.opCount
  * @param {boolean} params.isAsync
- * @param {"float32"|"float64"} [params.precision="float32"]
+ * @param {"float32"|"float64"} [params.precision="float64"]
  * @param {string} [params.requestedBackend="auto"]
  * @param {number} [params.parallelThreshold=16]
  * @param {boolean} [params.hasWorkerPool=false]
@@ -34,7 +34,7 @@ export function selectBackend({
   numQubits,
   opCount = 0,
   isAsync = false,
-  precision = "float32",
+  precision = "float64",
   requestedBackend = "auto",
   parallelThreshold = 16,
   hasWorkerPool = false,

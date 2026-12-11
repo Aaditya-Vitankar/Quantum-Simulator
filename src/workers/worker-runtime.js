@@ -21,7 +21,7 @@ const PARALLEL_KINDS = new Set([
 function canRunInWasmWorker(op, numQubits, _precision) {
   if (op.kind === "nop" || op.kind === "barrier") return true;
   if (!PARALLEL_KINDS.has(op.kind)) return false;
-  if ((op.kind === "mcx" || op.kind === "cu2x2") && op.allQubits.length > 16) return false;
+  if ((op.kind === "mcx" || op.kind === "cu2x2") && op.allQubits.length > 30) return false;
   if ((op.kind === "ccx" || op.kind === "cswap") && numQubits < 3) return false;
   if (op.kind === "diagn" && op.qubits.length > 5) return false;
   if (op.kind === "matn" && op.qubits.length > 4) return false;

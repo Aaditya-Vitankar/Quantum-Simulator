@@ -297,9 +297,14 @@ export function compileCircuitToIR(circuit, options = {}) {
     // Fast path for auto-generated multi-controlled gates (`mcx_*` / `mcu1_*`) when unmodified
     const customDef = customGates[gateName];
     if (!basicGates[gateName] && customDef) {
-      if (customDef._fastMCInfo && customDef._fastMCInfo.kind === "mcx") {
+      if (customDef._fastMCInfo && (customDef._fastMCInfo.kind === "mcx" || customDef._fastMCInfo.kind === "mcu1")) {
         const info = customDef._fastMCInfo;
-        const mapW = (w) => (reverseBitOrder ? (numQubits - 1) - w : w);
+        const mapW = (w) => {
+          if (!Number.isInteger(w) || w < 0 || w >= numQubits) {
+            throw new ValidationError(`Invalid qubit index ${w} for "${gateName}" in ${numQubits}-qubit circuit.`);
+          }
+          return reverseBitOrder ? (numQubits - 1) - w : w;
+        };
         const ctrls = [];
         let onesMask = 0;
         for (let i = 0; i < info.ctrlPolarity.length; i++) {
@@ -308,19 +313,40 @@ export function compileCircuitToIR(circuit, options = {}) {
           if (info.ctrlPolarity[i]) onesMask |= (1 << mw);
         }
         const tgt = mapW(wires[wires.length - 1]);
-        const op = {
-          kind: "mcx",
-          ctrls,
-          tgt,
-          allQubits: ctrls.concat([tgt]),
-          onesMask,
-          ctrlValMask: info.ctrlMask,
-          qubits: ctrls.concat([tgt]),
-          condition: cond,
-          col: topLevel ? col : -1,
-          wire: topLevel ? wire : -1
-        };
-        ops.push(op);
+        const allQubits = ctrls.concat([tgt]);
+        if (info.kind === "mcx") {
+          ops.push({
+            kind: "mcx",
+            ctrls,
+            tgt,
+            allQubits,
+            onesMask,
+            ctrlValMask: info.ctrlMask,
+            qubits: allQubits,
+            condition: cond,
+            col: topLevel ? col : -1,
+            wire: topLevel ? wire : -1
+          });
+        } else {
+          const customVars = { ...globalVars, ...paramScope };
+          const pObj = (gateOptions && gateOptions.params) || {};
+          const rawLam = pObj.lambda !== undefined ? pObj.lambda : (Array.isArray(pObj) ? pObj[0] : 0);
+          const lamStr = typeof rawLam === "string" ? substituteParamsInExpr(rawLam, paramScope) : rawLam;
+          const lam = evalMathString(lamStr ?? 0, customVars);
+          ops.push({
+            kind: "cu2x2",
+            ctrls,
+            tgt,
+            allQubits,
+            onesMask,
+            ctrlValMask: info.ctrlMask,
+            qubits: allQubits,
+            mat: new Float64Array([1, 0, 0, 0, 0, 0, Math.cos(lam), Math.sin(lam)]),
+            condition: cond,
+            col: topLevel ? col : -1,
+            wire: topLevel ? wire : -1
+          });
+        }
         return;
       }
 

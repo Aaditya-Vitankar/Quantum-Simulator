@@ -12,10 +12,10 @@ export const WASM_HEADER_BYTES = 32768; // Reserve 32 KiB header for matrices, e
  * Compute required memory in bytes for a statevector of `numQubits` at `precision`.
  * Uses floating-point powers of 2 so n >= 30 never overflows 32-bit bitshifts.
  * @param {number} numQubits
- * @param {"float32"|"float64"} [precision="float32"]
+ * @param {"float32"|"float64"} [precision="float64"]
  * @returns {{ numAmplitudes: number, bytesPerAmplitude: number, totalBytes: number }}
  */
-export function estimateStatevectorMemory(numQubits, precision = "float32") {
+export function estimateStatevectorMemory(numQubits, precision = "float64") {
   if (!Number.isInteger(numQubits) || numQubits < 0) {
     throw new ValidationError(`Invalid qubit count: ${numQubits}. Expected non-negative integer.`);
   }
@@ -46,7 +46,7 @@ export class StateBuffer {
   constructor() {
     this.numQubits = 0;
     this.numAmplitudes = 0;
-    this.precision = "float32";
+    this.precision = "float64";
     this.storageType = "none"; // "arraybuffer" | "wasm" | "wasm-shared"
     this.wasmMemory = null;
     this.dataOffsetBytes = 0;
@@ -58,15 +58,15 @@ export class StateBuffer {
    * Ensure the buffer holds at least `numQubits` amplitudes of `precision` using `mode`.
    * Reuses existing underlying storage whenever compatible and large enough.
    * @param {number} numQubits
-   * @param {"float32"|"float64"} [precision="float32"]
+   * @param {"float32"|"float64"} [precision="float64"]
    * @param {"arraybuffer"|"wasm"|"wasm-shared"} [mode="arraybuffer"]
    * @param {object} [limits]
    */
-  allocate(numQubits, precision = "float32", mode = "arraybuffer", limits = {}) {
+  allocate(numQubits, precision = "float64", mode = "arraybuffer", limits = {}) {
     const est = estimateStatevectorMemory(numQubits, precision);
     const caps = detectCapabilities();
 
-    const maxQubits = typeof limits.maxQubits === "number" ? limits.maxQubits : 27;
+    const maxQubits = typeof limits.maxQubits === "number" ? limits.maxQubits : 26;
     if (numQubits > maxQubits) {
       throw new MemoryLimitError(
         `Circuit requires ${numQubits} qubits (${formatBytes(est.totalBytes)}), exceeding configured maxQubits=${maxQubits}.`,

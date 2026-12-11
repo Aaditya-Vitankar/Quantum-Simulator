@@ -87,18 +87,18 @@ function approxEq(a, b, tol = 1e-5) {
     await warmUpWasmAsync();
     report.caps = caps;
 
-    // 1. UMD vs ESM parity & default float32 / maxQubits=27 config
+    // 1. UMD vs ESM parity & default float64 / maxQubits=26 config
     assert(typeof window.QuantumCircuit === "function", "UMD global QuantumCircuit missing");
     const cUmd = new window.QuantumCircuit(2);
-    assert(cUmd._engineOptions.precision === "float32", "Expected default precision float32");
-    assert(cUmd._engineOptions.maxQubits === 27, "Expected default maxQubits 27");
+    assert(cUmd._engineOptions.precision === "float64", "Expected default precision float64");
+    assert(cUmd._engineOptions.maxQubits === 26, "Expected default maxQubits 26");
     cUmd.addGate("h", 0, 0);
     cUmd.addGate("cx", 1, [0, 1]);
     cUmd.run();
-    approxEq(cUmd.probabilities()[0], 0.5, 1e-5);
-    approxEq(cUmd.probabilities()[1], 0.5, 1e-5);
-    cUmd.run(null, { precision: "float64" });
     approxEq(cUmd.probabilities()[0], 0.5, 1e-12);
+    approxEq(cUmd.probabilities()[1], 0.5, 1e-12);
+    cUmd.run(null, { precision: "float32" });
+    approxEq(cUmd.probabilities()[0], 0.5, 1e-5);
     report.tests.push("umd-global-parity");
 
     // 2. Teleportation + QASM + seed

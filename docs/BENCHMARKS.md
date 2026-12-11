@@ -3,7 +3,7 @@
 ## 1. 1-to-27 Qubits × 1-to-1000 Randomized Gates Sweep (vs Qiskit)
 
 Benchmarks deterministic randomized quantum circuits (`n = 1..27` qubits, `g = 1..1000` gate depths) across:
-- **Quantum Statevector Simulator (`backend: "auto"`, default `precision: "float32"`):** Adaptive engine (`js` for `n <= 7`, `wasm-simd` for `n = 8..15`, `wasm-threads` for `n >= 16`, with full `f32x4` SIMD kernels, topological commuting gate packing, and 2–4 qubit unitary/diagonal fusion; measured after 1-time `42.1 ms` warm-up).
+- **Quantum Statevector Simulator (`backend: "auto"`, run with `precision: "float32"`):** Adaptive engine (`js` for `n <= 7`, `wasm-simd` for `n = 8..15`, `wasm-threads` for `n >= 16`, with full `f32x4` SIMD kernels, topological commuting gate packing, and 2–4 qubit unitary/diagonal fusion; measured after 1-time `42.1 ms` warm-up; engine default precision is `float64` with `maxQubits: 26`).
 - **Qiskit Aer (`AerSimulator(method="statevector")`, C++ AVX2+OMP `complex128`):** Full `1..1000` sweeps across `n = 1..17` (`17,000` circuits) and depth checkpoints `[1, 10, 50, 100, 250, 500, 1000]` across `n = 18..27` (native basis gates, without transpilation overhead).
 - **Qiskit `Statevector` (`qiskit.quantum_info.Statevector`):** Full `1..1000` sweeps for `n = 1..12` (`12,000` circuits) and checkpoints `[1, 10, 50, 100, 250, 500, 1000]` for `n = 13..20` (`12.82 s` at `n = 20, g = 1000`).
 

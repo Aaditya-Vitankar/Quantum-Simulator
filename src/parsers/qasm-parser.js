@@ -178,7 +178,9 @@ export function importQASM(circuit, input, errorCallback, compatibilityMode = fa
   const consume = () => tokens[pos++] || null;
 
   const addError = (msg, tok) => {
-    errors.push({ msg, line: tok ? tok.line : 0, col: tok ? tok.col : 0 });
+    const fallback = tokens.length ? tokens[tokens.length - 1] : null;
+    const tRef = tok || fallback;
+    errors.push({ msg, line: tRef ? tRef.line : 1, col: tRef ? tRef.col : 1 });
   };
 
   const expectOp = (val) => {
