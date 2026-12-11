@@ -731,8 +731,8 @@ qc.getRawGate(qc.basicGates.rx, { params: { theta: "pi/4" } });
 | `grayCodeChain(numCtrlQubits, gateName, gateOpts)` | `number`, root 2q gate, options | Gray-code CNOT + alternating-sign controlled gate decomposition rules |
 | `MCU1Circuit(ctrlQubits)` | `number \| (boolean \| number)[]` | New `QuantumCircuit` implementing `mcu1` (inverted controls when element is falsy / `< 0`) |
 | `MCXCircuit(ctrlQubits)` | `number \| (boolean \| number)[]` | New `QuantumCircuit` implementing `mcx` via `H` + `mcu1` + `H` (or `cx`/`ccx` for 1–2 controls) |
-| `registerMCXGate(ctrlQubits)` | `number \| (boolean \| number)[]` | Registers `mcx_k` or `mcx_k_mask` with `_fastMCInfo` (`O(2^{n-c})` direct kernel) and returns gate name |
-| `registerMCU1Gate(ctrlQubits)` | `number \| (boolean \| number)[]` | Registers `mcu1_k` or `mcu1_k_mask` and returns gate name |
+| `registerMCXGate(ctrlQubits)` | `number \| (boolean \| number)[]` | Registers `mcx_k` or `mcx_k_mask` with `_fastMCInfo` ($O(k)$ metadata for `k > 8`, lazy decomposition `k <= 14`; `O(2^{n-c})` direct WASM/JS kernel up to `30` qubits) |
+| `registerMCU1Gate(ctrlQubits)` | `number \| (boolean \| number)[]` | Registers `mcu1_k` or `mcu1_k_mask` with `_fastMCInfo` ($O(k)$ metadata for `k > 8`, `O(2^{n-c})` direct `cu2x2` kernel) and returns gate name |
 | `registerMultiControlledGate(rootName, ctrlQubits)` | `"cx" \| "cu1"`, controls | Calls `registerMCXGate` / `registerMCU1Gate`; returns name or `""` |
 | `getOrRegisterMultiControlledEquivalent(gateName, inverseControl)` | Gate name, `boolean` | Finds `"c" + gateName` / matching `drawingInfo.root`, or registers/extends `mcx`/`mcu1` equivalent |
 | `removeUnusedMultiControlledGates()` | None | Deletes unreferenced `mcx_*` / `mcu1_*` entries from `this.customGates` |
@@ -828,14 +828,13 @@ Computes the tensor product state across subcircuits mapped to target wires (`co
 - **`circuit.probabilities()`**: Single-pass `O(2^n)` vector `[P(q_0=1), P(q_1=1), ...]`. Bell verified response (`float32`): `[0.49999998288573, 0.49999998288573]`.
 - **`circuit.probability(wire)`**: Marginal `P(wire = 1)` (`number`).
 - **`circuit.partialTrace(qubit)`**: Reduced 2x2 density matrix `[[rho00, rho01], [rho10, rho11]]` with `ComplexValue` entries (Bell verified: `[[{re:0.4999999828857291,im:0}, {re:0,im:0}], [{re:0,im:0}, {re:0.4999999828857291,im:0}]]`).
-- **`circuit.angles()`**: Bloch coordinates & angles array (one object per wire):
+- **`circuit.angles()`**: Bloch coordinates & angles array computed via cache-tiled single-pass reduction (one object per wire; maximally mixed qubits with `radius < 1e-14` clamp deterministically to `theta: 0, phi: 0`):
   ```json
   [
-    { "theta": 1.570796326795, "phi": 0, "thetaDeg": 90, "phiDeg": 0, "radius": 0, "x": 0, "y": 0, "z": 0 },
-    { "theta": 1.570796326795, "phi": 0, "thetaDeg": 90, "phiDeg": 0, "radius": 0, "x": 0, "y": 0, "z": 0 }
+    { "theta": 0, "phi": 0, "thetaDeg": 0, "phiDeg": 0, "radius": 0, "x": 0, "y": 0, "z": 0 },
+    { "theta": 0, "phi": 0, "thetaDeg": 0, "phiDeg": 0, "radius": 0, "x": 0, "y": 0, "z": 0 }
   ]
   ```
-  (Maximal entanglement yields Bloch radius `0`.)
 - **`circuit.densityMatrix()`**: Full `2^n x 2^n` pure-state density matrix `|psi><psi|` of `ComplexValue` entries. Throws `MemoryLimitError` when `numQubits > 12` (`Refusing to materialize N x N density matrix`).
 - **`circuit.getBipartiteState(q1, q2)`**: 2-qubit dictionary `{ [0..3]: ComplexValue }` (`|q1 q2>` bipartite slice). Bell verified: `{ "0": { re: 0.7071067690849304, im: 0 }, "3": { re: 0.7071067690849304, im: 0 } }`.
 - **`circuit.chanceMap()`**: Pairwise entanglement/concurrence matrix across all qubit pairs `(i, j)`. Verified response on Bell state (note the `concurence` / `concurencePercent` property names):

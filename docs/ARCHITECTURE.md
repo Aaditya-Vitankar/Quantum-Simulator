@@ -85,7 +85,7 @@ src/
 2. **Two-Qubit & Controlled Kernels:**
    - `swap`: `0.25 × 2^n` pair swaps (0 FLOPs).
    - `cx`, `cy`, `cz`, `ch`, `csrn`, `crx`, `cry`, `crz`, `cu1`, `cu2`, `cu3`, `cs`, `ct`, `csdg`, `ctdg`: Qiskit Aer `index0`-style subspace traversal over only `2^{n-1}` / `2^{n-2}` / `2^{n-c}` indices where control bit(s) == 1.
-   - `ccx`, `cswap`, `mcx`: direct `O(2^{n-c})` subspace kernels without circuit decomposition overhead.
+   - `ccx`, `cswap`, `mcx`, `mcu1`: direct `O(2^{n-c})` subspace kernels up to `30` qubits in WASM SIMD/Workers with $O(k)$ registration (no $2^k$ circuit decomposition overhead).
    - `xx`, `yy`, `iswap`, `srswap`, `xy`: 2×2 subspace butterflies on `(00,11)` / `(01,10)` instead of dense 4×4 matrix multiplication.
    - `zz` & multi-qubit diagonal gates: in-place diagonal scaling without temp caches.
 3. **N-Qubit Fused Unitary (`k = 2..4` qubits):**
@@ -128,6 +128,7 @@ At startup, `CapabilityProbe` inspects the runtime environment (browser or Node.
 ## 5. Measurement & Shot Sampling
 
 - **Marginal probabilities (`probabilities()`):** Single linear `O(2^n)` pass accumulating `P(q_w = 1)` across all wires simultaneously.
+- **Bloch vectors (`angles()`) & top-K readout (`topStates()`, `getReadoutSummary()`):** Cache-tiled single-pass Bloch reduction for low wires (`q <= 11`) + sequential high-wire streaming (clamping `radius < 1e-14` to `theta = 0, phi = 0`), paired with a single `O(2^n log K)` fixed-size min-heap scan for top basis states without `2^n` JS object allocations.
 - **Single-shot collapse (`measure()`, `measureAll()`, `resetQubit()`):** Single-pass CDF scan (`O(2^n)`) ignoring cancellation residual noise (`p <= 1e-26`), with in-place projection + renormalization.
 - **High-throughput multishot (`measureAllMultishot(shots)`):**
   - **Static circuits:** Generate `shots` uniform floats, sort ascending (`O(shots log shots)`), and perform **one single `O(2^n)` sweep** over the statevector (`O(2^n + shots log shots)` total time, zero `O(2^n)` auxiliary buffers).
