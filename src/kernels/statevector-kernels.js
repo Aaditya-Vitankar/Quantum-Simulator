@@ -1,5 +1,5 @@
 /**
- * High-performance in-place JavaScript TypedArray statevector kernels.
+ * Statevector Simulator — High-performance in-place JavaScript TypedArray kernels.
  * Operates on interleaved Float64Array / Float32Array [re0, im0, re1, im1, ...]
  * using little-endian qubit indexing (wire 0 = LSB bit 0).
  * Zero per-gate heap allocations inside hot loops.

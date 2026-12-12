@@ -1,6 +1,6 @@
 /**
- * High-performance measurement, probability, state collapse, partial trace,
- * and O(2^n + shots log shots) single-pass shot sampling engine.
+ * Statevector Simulator — Measurement, probability, state collapse, partial trace,
+ * and O(2^n + shots log shots) single-pass shot sampling engine (plus shared PRNG).
  */
 
 import { ComplexValue } from "../math/safe-expr.js";

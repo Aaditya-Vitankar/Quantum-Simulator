@@ -1,5 +1,6 @@
 /**
- * Statevector memory estimation, aligned buffer management, reuse pooling, and safety checks.
+ * Statevector (2^n) and Density Matrix (4^n) memory estimation,
+ * aligned buffer management, reuse pooling, and safety checks.
  */
 
 import { MemoryLimitError, ValidationError } from "../errors.js";
@@ -31,6 +32,28 @@ export function estimateStatevectorMemory(numQubits, precision = "float64") {
   return { numAmplitudes, bytesPerAmplitude, totalBytes };
 }
 
+/**
+ * Compute required memory in bytes for an n-qubit density matrix (4^n = 2^(2n) complex entries).
+ * @param {number} numQubits
+ * @param {"float32"|"float64"} [precision="float64"]
+ * @returns {{ numEntries: number, bytesPerEntry: number, totalBytes: number }}
+ */
+export function estimateDensityMatrixMemory(numQubits, precision = "float64") {
+  if (!Number.isInteger(numQubits) || numQubits < 0) {
+    throw new ValidationError(`Invalid qubit count: ${numQubits}. Expected non-negative integer.`);
+  }
+  if (precision !== "float64" && precision !== "float32") {
+    throw new ValidationError(`Unsupported precision "${precision}". Expected "float32" or "float64".`);
+  }
+  if (numQubits > 25) {
+    throw new MemoryLimitError(`Requested ${numQubits} qubits exceeds practical classical density matrix memory limits.`);
+  }
+  const bytesPerEntry = precision === "float64" ? 16 : 8;
+  const numEntries = Math.pow(2, 2 * numQubits);
+  const totalBytes = numEntries * bytesPerEntry;
+  return { numEntries, bytesPerEntry, totalBytes };
+}
+
 function formatBytes(bytes) {
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
@@ -45,6 +68,8 @@ function formatBytes(bytes) {
 export class StateBuffer {
   constructor() {
     this.numQubits = 0;
+    this.logicalQubits = 0;
+    this.isDensityMatrix = false;
     this.numAmplitudes = 0;
     this.precision = "float64";
     this.storageType = "none"; // "arraybuffer" | "wasm" | "wasm-shared"
@@ -139,7 +164,9 @@ export class StateBuffer {
         const totalBytes = WASM_HEADER_BYTES + est.totalBytes;
         const pages = Math.max(1, Math.ceil(totalBytes / WASM_PAGE_BYTES));
         const shared = mode === "wasm-shared";
-        const preferredMaxPages = Math.min(32768, Math.max(pages, 16384)); // up to 1-2 GiB virtual cap
+        const preferredMaxPages = shared
+          ? Math.min(32768, Math.max(pages, 16384))
+          : Math.min(32768, Math.max(pages * 4, 256)); // avoid 1 GiB VA reservation on small unshared circuits
         let mem;
         try {
           mem = new WebAssembly.Memory({ initial: pages, maximum: preferredMaxPages, shared });
@@ -168,9 +195,53 @@ export class StateBuffer {
     }
 
     this.numQubits = numQubits;
+    this.logicalQubits = numQubits;
+    this.isDensityMatrix = false;
     this.numAmplitudes = est.numAmplitudes;
     this.precision = precision;
     return this.view;
+  }
+
+  /**
+   * Allocate an n-qubit density matrix mapped onto 2*n vectorized indices (4^n complex entries).
+   * Enforces default maxQubits=13 unless overridden via limits.maxQubits.
+   * @param {number} numQubits
+   * @param {"float32"|"float64"} [precision="float64"]
+   * @param {"arraybuffer"|"wasm"|"wasm-shared"} [mode="arraybuffer"]
+   * @param {object} [limits]
+   */
+  allocateDensityMatrix(numQubits, precision = "float64", mode = "arraybuffer", limits = {}) {
+    const maxQubits = typeof limits.maxQubits === "number" ? limits.maxQubits : 13;
+    const est = estimateDensityMatrixMemory(numQubits, precision);
+    if (numQubits > maxQubits) {
+      throw new MemoryLimitError(
+        `Density matrix for ${numQubits} qubits (${formatBytes(est.totalBytes)}) exceeds configured maxQubits=${maxQubits}.`,
+        { numQubits, requiredBytes: est.totalBytes, maxQubits }
+      );
+    }
+    const doubledLimits = {
+      ...limits,
+      maxQubits: maxQubits * 2
+    };
+    const view = this.allocate(2 * numQubits, precision, mode, doubledLimits);
+    this.logicalQubits = numQubits;
+    this.isDensityMatrix = true;
+    return view;
+  }
+
+  /**
+   * Initialize density matrix to |basisIndex><basisIndex| (default |0...0><0...0|).
+   * @param {number} [basisIndex=0]
+   */
+  initDensityBasisState(basisIndex = 0) {
+    const view = this.refreshView();
+    if (!view) return;
+    view.fill(0);
+    const dim = Math.pow(2, this.logicalQubits);
+    if (basisIndex >= 0 && basisIndex < dim) {
+      const flatIdx = basisIndex * dim + basisIndex;
+      view[flatIdx * 2] = 1;
+    }
   }
 
   /**
@@ -210,6 +281,8 @@ export class StateBuffer {
     this.dataOffsetBytes = 0;
     this.capacityBytes = 0;
     this.numQubits = 0;
+    this.logicalQubits = 0;
+    this.isDensityMatrix = false;
     this.numAmplitudes = 0;
   }
 }

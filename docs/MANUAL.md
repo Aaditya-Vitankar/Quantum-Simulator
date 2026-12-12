@@ -1,4 +1,4 @@
-# Quantum Statevector Simulator — Complete User & API Manual
+# Quantum Statevector & Density Matrix Simulator — Complete User & API Manual
 
 > **Package:** `quantum-statevector-simulator` (`v1.0.0`)  
 > **Dependencies:** Zero runtime dependencies (pure JavaScript + precompiled WebAssembly `v128` SIMD + Web Workers + optional WebGPU)
@@ -28,6 +28,7 @@
 8. [Hardware Adaptation, Backends & Memory Management](#8-hardware-adaptation-backends--memory-management)
 9. [Numerical Precision, Determinism & Security Guarantees](#9-numerical-precision-determinism--security-guarantees)
 10. [Error Handling & Troubleshooting Catalog](#10-error-handling--troubleshooting-catalog)
+11. [Density Matrix & Quantum Noise Simulation](#11-density-matrix--quantum-noise-simulation)
 
 ---
 
@@ -471,7 +472,7 @@ Sets persistent engine defaults stored in `this._engineOptions`. Accepts partial
     maxQubits: 26,           // Hard safety qubit limit before allocation (1 GiB in float64)
     maxMemoryBytes: undefined, // Custom byte ceiling (overrides detected host cap)
     fusion: true,            // Enable IR gate fusion optimization
-    fusionThreshold: 10,     // Minimum qubits before multi-qubit unitary/diagonal fusion engages
+    fusionThreshold: 12,     // Minimum qubits before multi-qubit unitary/diagonal fusion engages
     fusionMaxQubits: 4,      // Max qubits per fused unitary (2..4; capped at 2 on WebGPU)
     parallelThreshold: 16,   // Minimum qubits for auto selection of wasm-threads
     seed: undefined          // Numeric seed for deterministic Mulberry32 PRNG
@@ -1176,8 +1177,8 @@ Verified complete inventory of `circuit.basicGates` (count: **55**):
 When `backend === "auto"`, `selectBackend` evaluates conditions in this exact order:
 
 1. **Small circuits (`numQubits <= 7`, `<= 128` amplitudes):** Selects `js` (`reason: "small-circuit-js"`) to eliminate WASM boundary & thread-dispatch overhead.
-2. **Async WebGPU (`isAsync && precision === "float32"`):** Selects `webgpu` (`reason: "adaptive-webgpu-f32"`) when `webgpuAvailable && hasWebGPUExecutor && numQubits >= 16 && opCount >= 40` and `2^n * 8 <= webgpuLimits.maxStorageBufferBindingSize` (fusion capped at `<= 2` qubits including 1Q/2Q diagonal gates for native WGSL compute shaders).
-3. **Async Multithreaded WASM SIMD:** Selects `wasm-threads` (`reason: "adaptive-wasm-threads"`) when `isAsync && hasWorkerPool && caps.hasMultithreading && caps.logicalCores > 1 && numQubits >= parallelThreshold` (default `16`). Runs all 21 gate & fused `diagn`/`matn` kernels natively in both `float32` (`f32x4` paired-complex SIMD) and `float64` (`f64x2` SIMD).
+2. **Async WebGPU (`isAsync && precision === "float32"`):** Selects `webgpu` (`reason: "adaptive-webgpu-f32"`) when `webgpuAvailable && hasWebGPUExecutor && numQubits >= 22 && opCount >= 80` and `2^n * 8 <= webgpuLimits.maxStorageBufferBindingSize` (fusion capped at `<= 2` qubits including 1Q/2Q diagonal gates for native WGSL compute shaders).
+3. **Async Multithreaded WASM SIMD:** Selects `wasm-threads` (`reason: "adaptive-wasm-threads"`) when `isAsync && hasWorkerPool && caps.hasMultithreading && caps.logicalCores > 1 && numQubits >= parallelThreshold` (default `16`). Runs all 25 gate & fused `diagn`/`matn` kernels natively in both `float32` (`f32x4` paired-complex SIMD) and `float64` (`f64x2` SIMD).
 4. **Single-Threaded WASM SIMD:** Selects `wasm-simd` (`reason: "adaptive-wasm-simd"`) when `caps.hasWasmSimd` (and WASM binary is already synchronously compiled or running via `runAsync()`).
 5. **Baseline Scalar WASM:** Selects `wasm` (`reason: "adaptive-wasm-scalar"`) when `caps.hasWasm`.
 6. **Universal JS Fallback:** Returns `js` (`reason: "fallback-js"`).
@@ -1290,3 +1291,65 @@ Every simulator failure throws a subclass of `QuantumSimulatorError` (exported d
 | `NumericalValidationError` | `ERR_NUMERICAL_VALIDATION` | `Invalid initialState norm (0). Statevector must be normalized.` | `NaN`/`Infinity` amplitude or zero-norm state passed to `initialState` / encountered at measurement. Ensure statevectors are finite and normalized. |
 | `ExecutionTimeoutError` | `ERR_EXECUTION_TIMEOUT` | `Circuit execution aborted by AbortSignal.` | `timeoutMs` elapsed or `AbortController.abort()` triggered on `signal`. Increase `timeoutMs` or split work. |
 | `CapabilityError` | `ERR_CAPABILITY` | `WebGPU is not available in this runtime.` | Explicitly pinned `backend: "wasm-threads"` / `"webgpu"` in synchronous `run()`, without `runAsync()`, or on a host lacking `SharedArrayBuffer` (COOP/COEP headers missing) / `navigator.gpu`. Leave `backend: "auto"` to allow graceful fallback. |
+
+---
+
+## 11. Density Matrix & Quantum Noise Simulation
+
+Switch from pure statevector evolution to full mixed-state density matrix evolution or Monte Carlo trajectory simulation via `setEngineOptions`:
+
+| `method` | Memory | Default `maxQubits` | Use Case |
+| --- | --- | --- | --- |
+| `"statevector"` *(default)* | $2^n \times 16$ B (`float64`) | `26` | Ideal unitary circuits & projective measurement. |
+| `"density_matrix"` | $4^n \times 16$ B (`float64`) | `13` (`1 GiB`) | Exact mixed-state noise, decoherence, partial trace, & readout errors. |
+| `"statevector_trajectory"` | $2^n \times 16$ B (`float64`) | `26` | Monte Carlo unraveling for noisy circuits with $n > 13$ (`measureAllMultishot`). |
+
+### Noise Models & Quantum Channels
+
+```js
+import QuantumCircuit, {
+  NoiseModel,
+  QuantumError,
+  ReadoutError,
+  depolarizingError,
+  pauliError,
+  bitFlipError,
+  phaseFlipError,
+  bitPhaseFlipError,
+  amplitudeDampingError,
+  phaseDampingError,
+  thermalRelaxationError,
+  resetError,
+  coherentUnitaryError,
+  estimateDensityMatrixMemory,
+} from "quantum-statevector-simulator";
+
+const mem = estimateDensityMatrixMemory(10, "float64"); // { qubits: 10, stateDim: 1024, amplitudes: 1048576, bytes: 16777216, megabytes: 16 }
+
+const noise = new NoiseModel();
+noise.addAllQubitQuantumError(depolarizingError(0.001, 1), ["h", "rx", "ry", "rz"]);
+noise.addAllQubitQuantumError(depolarizingError(0.01, 2), ["cx"]);
+noise.addAllQubitQuantumError(thermalRelaxationError(50e-6, 70e-6, 50e-9), ["h"]);
+noise.addAllQubitReadoutError(new ReadoutError([[0.985, 0.015], [0.02, 0.98]]));
+
+const qc = new QuantumCircuit(3);
+qc.setEngineOptions({ method: "density_matrix", precision: "float64" });
+qc.setNoiseModel(noise);
+qc.addGate("h", 0, 0);
+qc.addGate("cx", 1, [0, 1]);
+qc.addGate("cx", 2, [1, 2]);
+await qc.runAsync();
+```
+
+- **`NoiseModel`**: `addAllQubitQuantumError(error, gates)`, `addQuantumError(error, gates, qubits)`, `addAllQubitReadoutError(readoutError)`, `addReadoutError(readoutError, qubits)`.
+- **Channel Constructors**: `depolarizingError(p, numQubits)`, `pauliError(terms)`, `bitFlipError(p)`, `phaseFlipError(p)`, `bitPhaseFlipError(p)`, `amplitudeDampingError(gamma)`, `phaseDampingError(lambda)`, `thermalRelaxationError(t1, t2, gateTime, excitedStatePopulation?)`, `resetError(p0, p1)`, `coherentUnitaryError(unitaryFlat, numQubits)`, `new QuantumError(krausList, numQubits)`.
+
+### Density Matrix Metrics & Inspection Methods
+
+- `qc.setNoiseModel(noiseModel)` — Attaches (or clears with `null`) a `NoiseModel` for `density_matrix` or `statevector_trajectory` runs.
+- `qc.getDensityMatrixView()` — Returns a zero-copy typed array view (`Float64Array` or `Float32Array`) over the vectorized $2^n \times 2^n$ density matrix (`flatIdx = row | (col << n)`).
+- `qc.trace()` — Returns $\operatorname{Tr}(\rho)$ (should be `1.0`).
+- `qc.purity()` — Returns $\operatorname{Tr}(\rho^2) \in [2^{-n}, 1]$ (`1.0` for pure states).
+- `qc.entropy(base = 2)` — Returns von Neumann entropy $S(\rho) = -\operatorname{Tr}(\rho \log_{\text{base}} \rho)$ (`n <= 7`).
+- `qc.expectationValue(observable)` — Computes $\operatorname{Tr}(O\rho)$ in $O(2^n)$ for Pauli strings (e.g. `"ZZ"`, `"IXY"`), weighted Pauli sums (`[{ pauli, coeff }]`), or dense $2^n \times 2^n$ observables.
+- `qc.stateFidelity(target)` — Computes Uhlmann-Jozsa fidelity $F(\rho, \sigma)$ against a pure statevector or another `QuantumCircuit` / density matrix.

@@ -1,5 +1,6 @@
 /**
- * Build script that generates WebAssembly Text (WAT) kernels for:
+ * Build script that generates WebAssembly Text (WAT) kernels for both the Statevector
+ * and Density Matrix Simulators across three compilation targets:
  *   1. simd: v128 SIMD kernels with unshared memory
  *   2. simdThreads: v128 SIMD kernels with shared memory (Web Workers + SharedArrayBuffer)
  *   3. scalar: baseline non-SIMD kernels (fallback for runtimes without WASM SIMD)
@@ -142,7 +143,77 @@ function buildWat({ simd, shared }) {
   )`;
   }
 
-  // 2-qubit lo/hi index pair scaffold
+  // 2-qubit lo/hi index pair scaffold with contiguous inner chunking when qLo >= 1
+  function gen2QChunkedKernel(name, shiftBits, extraParams, initCode, body) {
+    const sh = shiftBits;
+    const stepBytes = 1 << sh;
+    return `
+  (func (export "${name}") (param $dataPtr i32) (param $q0 i32) (param $q1 i32) ${extraParams} (param $startK i32) (param $endK i32)
+    (local $qLo i32)
+    (local $qHi i32)
+    (local $loMask i32)
+    (local $midMask i32)
+    (local $hiMask i32)
+    (local $qLoStride i32)
+    (local $m0 i32)
+    (local $m1 i32)
+    (local $m0B i32)
+    (local $m1B i32)
+    (local $m01B i32)
+    (local $k i32)
+    (local $rem i32)
+    (local $chunk i32)
+    (local $base i32)
+    (local $p0 i32)
+    (local $pEnd i32)
+    (local $p1 i32)
+    ${initCode.locals || ""}
+    ${initCode.body || ""}
+    (if (i32.lt_u (local.get $q0) (local.get $q1))
+      (then (local.set $qLo (local.get $q0)) (local.set $qHi (local.get $q1)))
+      (else (local.set $qLo (local.get $q1)) (local.set $qHi (local.get $q0)))
+    )
+    (local.set $qLoStride (i32.shl (i32.const 1) (local.get $qLo)))
+    (local.set $loMask (i32.sub (local.get $qLoStride) (i32.const 1)))
+    (local.set $midMask (i32.xor (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1)) (local.get $loMask)))
+    (local.set $hiMask (i32.xor (i32.const -1) (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1))))
+    (local.set $m0 (i32.shl (i32.const 1) (local.get $q0)))
+    (local.set $m1 (i32.shl (i32.const 1) (local.get $q1)))
+    (local.set $m0B (i32.shl (local.get $m0) (i32.const ${sh})))
+    (local.set $m1B (i32.shl (local.get $m1) (i32.const ${sh})))
+    (local.set $m01B (i32.or (local.get $m0B) (local.get $m1B)))
+    (local.set $k (local.get $startK))
+    (block $outer_done
+      (loop $outer_loop
+        (br_if $outer_done (i32.ge_u (local.get $k) (local.get $endK)))
+        (local.set $rem (i32.sub (local.get $qLoStride) (i32.and (local.get $k) (local.get $loMask))))
+        (local.set $chunk (i32.sub (local.get $endK) (local.get $k)))
+        (if (i32.lt_u (local.get $rem) (local.get $chunk))
+          (then (local.set $chunk (local.get $rem)))
+        )
+        (local.set $base
+          (i32.or
+            (i32.or
+              (i32.shl (i32.and (local.get $k) (local.get $hiMask)) (i32.const 2))
+              (i32.shl (i32.and (local.get $k) (local.get $midMask)) (i32.const 1)))
+            (i32.and (local.get $k) (local.get $loMask))))
+        (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const ${sh}))))
+        (local.set $pEnd (i32.add (local.get $p0) (i32.shl (local.get $chunk) (i32.const ${sh}))))
+        (block $in_done
+          (loop $in_loop
+            (br_if $in_done (i32.ge_u (local.get $p0) (local.get $pEnd)))
+            ${body}
+            (local.set $p0 (i32.add (local.get $p0) (i32.const ${stepBytes})))
+            (br $in_loop)
+          )
+        )
+        (local.set $k (i32.add (local.get $k) (local.get $chunk)))
+        (br $outer_loop)
+      )
+    )
+  )`;
+  }
+  // Keep gen2QKernel alias for callers using $base directly
   function gen2QKernel(name, extraParams, initCode, body) {
     return `
   (func (export "${name}") (param $dataPtr i32) (param $q0 i32) (param $q1 i32) ${extraParams} (param $startK i32) (param $endK i32)
@@ -483,52 +554,166 @@ function buildWat({ simd, shared }) {
     `
   )}
 
-  ${gen2QKernel("apply_swap_f64", "",
-    { locals: "(local $a0 v128) (local $a1 v128)" },
+  ${gen2QChunkedKernel("apply_swap_f64", 4, "",
+    { locals: "(local $pa i32) (local $pb i32) (local $a0 v128) (local $a1 v128)" },
     `
-      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m0)) (i32.const 4))))
-      (local.set $p1 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m1)) (i32.const 4))))
-      (local.set $a0 (v128.load (local.get $p0)))
-      (local.set $a1 (v128.load (local.get $p1)))
-      (v128.store (local.get $p0) (local.get $a1))
-      (v128.store (local.get $p1) (local.get $a0))
-    `
-  )}
-
-  ${gen2QKernel("apply_cx_f64", "",
-    { locals: "(local $a0 v128) (local $a1 v128)" },
-    `
-      (local.set $base (i32.or (local.get $base) (local.get $m0)))
-      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 4))))
-      (local.set $p1 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m1)) (i32.const 4))))
-      (local.set $a0 (v128.load (local.get $p0)))
-      (local.set $a1 (v128.load (local.get $p1)))
-      (v128.store (local.get $p0) (local.get $a1))
-      (v128.store (local.get $p1) (local.get $a0))
+      (local.set $pa (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $pb (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $a0 (v128.load (local.get $pa)))
+      (local.set $a1 (v128.load (local.get $pb)))
+      (v128.store (local.get $pa) (local.get $a1))
+      (v128.store (local.get $pb) (local.get $a0))
     `
   )}
 
-  ${gen2QKernel("apply_cz_f64", "",
-    {},
+  ${gen2QChunkedKernel("apply_cx_f64", 4, "",
+    { locals: "(local $pa i32) (local $pb i32) (local $a0 v128) (local $a1 v128)" },
     `
-      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (i32.or (local.get $m0) (local.get $m1))) (i32.const 4))))
-      (v128.store (local.get $p0) (f64x2.neg (v128.load (local.get $p0))))
+      (local.set $pa (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $pb (i32.add (local.get $pa) (local.get $m1B)))
+      (local.set $a0 (v128.load (local.get $pa)))
+      (local.set $a1 (v128.load (local.get $pb)))
+      (v128.store (local.get $pa) (local.get $a1))
+      (v128.store (local.get $pb) (local.get $a0))
     `
   )}
 
-  ${gen2QKernel("apply_cp_f64", "(param $cosL f64) (param $sinL f64)",
+  ${gen2QChunkedKernel("apply_cz_f64", 4, "",
+    { locals: "(local $pa i32)" },
+    `
+      (local.set $pa (i32.add (local.get $p0) (local.get $m01B)))
+      (v128.store (local.get $pa) (f64x2.neg (v128.load (local.get $pa))))
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_cp_f64", 4, "(param $cosL f64) (param $sinL f64)",
     {
-      locals: "(local $a v128) (local $sw v128) (local $urr v128) (local $uii v128)",
+      locals: "(local $pa i32) (local $a v128) (local $sw v128) (local $urr v128) (local $uii v128)",
       body: `
         (local.set $urr (f64x2.splat (local.get $cosL)))
         (local.set $uii (f64x2.replace_lane 0 (f64x2.splat (local.get $sinL)) (f64.neg (local.get $sinL))))
       `
     },
     `
-      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (i32.or (local.get $m0) (local.get $m1))) (i32.const 4))))
+      (local.set $pa (i32.add (local.get $p0) (local.get $m01B)))
+      (local.set $a (v128.load (local.get $pa)))
+      (local.set $sw (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))
+      (v128.store (local.get $pa) ${simdCMulPre("(local.get $a)", "(local.get $sw)", "(local.get $urr)", "(local.get $uii)")})
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_xx_f64", 4, "(param $c f64) (param $s f64)",
+    {
+      locals: "(local $p2 i32) (local $p3 i32) (local $vc v128) (local $vs v128) (local $a0 v128) (local $a1 v128) (local $a2 v128) (local $a3 v128) (local $s0 v128) (local $s1 v128) (local $s2 v128) (local $s3 v128)",
+      body: `
+        (local.set $vc (f64x2.splat (local.get $c)))
+        (local.set $vs (f64x2.replace_lane 1 (f64x2.splat (local.get $s)) (f64.neg (local.get $s))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $p3 (i32.add (local.get $p0) (local.get $m01B)))
+      (local.set $a0 (v128.load (local.get $p0)))
+      (local.set $a3 (v128.load (local.get $p3)))
+      (local.set $s0 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a0) (local.get $a0)))
+      (local.set $s3 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a3) (local.get $a3)))
+      (v128.store (local.get $p0) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a0)) (f64x2.mul (local.get $vs) (local.get $s3))))
+      (v128.store (local.get $p3) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a3)) (f64x2.mul (local.get $vs) (local.get $s0))))
+      (local.set $a1 (v128.load (local.get $p1)))
+      (local.set $a2 (v128.load (local.get $p2)))
+      (local.set $s1 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a1) (local.get $a1)))
+      (local.set $s2 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a2) (local.get $a2)))
+      (v128.store (local.get $p1) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a1)) (f64x2.mul (local.get $vs) (local.get $s2))))
+      (v128.store (local.get $p2) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a2)) (f64x2.mul (local.get $vs) (local.get $s1))))
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_yy_f64", 4, "(param $c f64) (param $s f64)",
+    {
+      locals: "(local $p2 i32) (local $p3 i32) (local $vc v128) (local $vs03 v128) (local $vs12 v128) (local $a0 v128) (local $a1 v128) (local $a2 v128) (local $a3 v128) (local $s0 v128) (local $s1 v128) (local $s2 v128) (local $s3 v128)",
+      body: `
+        (local.set $vc (f64x2.splat (local.get $c)))
+        (local.set $vs03 (f64x2.replace_lane 0 (f64x2.splat (local.get $s)) (f64.neg (local.get $s))))
+        (local.set $vs12 (f64x2.replace_lane 1 (f64x2.splat (local.get $s)) (f64.neg (local.get $s))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $p3 (i32.add (local.get $p0) (local.get $m01B)))
+      (local.set $a0 (v128.load (local.get $p0)))
+      (local.set $a3 (v128.load (local.get $p3)))
+      (local.set $s0 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a0) (local.get $a0)))
+      (local.set $s3 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a3) (local.get $a3)))
+      (v128.store (local.get $p0) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a0)) (f64x2.mul (local.get $vs03) (local.get $s3))))
+      (v128.store (local.get $p3) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a3)) (f64x2.mul (local.get $vs03) (local.get $s0))))
+      (local.set $a1 (v128.load (local.get $p1)))
+      (local.set $a2 (v128.load (local.get $p2)))
+      (local.set $s1 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a1) (local.get $a1)))
+      (local.set $s2 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a2) (local.get $a2)))
+      (v128.store (local.get $p1) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a1)) (f64x2.mul (local.get $vs12) (local.get $s2))))
+      (v128.store (local.get $p2) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a2)) (f64x2.mul (local.get $vs12) (local.get $s1))))
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_zz_f64", 4, "(param $c f64) (param $s f64)",
+    {
+      locals: "(local $p2 i32) (local $p3 i32) (local $vc v128) (local $vs03 v128) (local $vs12 v128) (local $a v128) (local $sw v128)",
+      body: `
+        (local.set $vc (f64x2.splat (local.get $c)))
+        (local.set $vs03 (f64x2.replace_lane 1 (f64x2.splat (local.get $s)) (f64.neg (local.get $s))))
+        (local.set $vs12 (f64x2.replace_lane 0 (f64x2.splat (local.get $s)) (f64.neg (local.get $s))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $p3 (i32.add (local.get $p0) (local.get $m01B)))
       (local.set $a (v128.load (local.get $p0)))
       (local.set $sw (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))
-      (v128.store (local.get $p0) ${simdCMulPre("(local.get $a)", "(local.get $sw)", "(local.get $urr)", "(local.get $uii)")})
+      (v128.store (local.get $p0) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a)) (f64x2.mul (local.get $vs03) (local.get $sw))))
+      (local.set $a (v128.load (local.get $p3)))
+      (local.set $sw (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))
+      (v128.store (local.get $p3) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a)) (f64x2.mul (local.get $vs03) (local.get $sw))))
+      (local.set $a (v128.load (local.get $p1)))
+      (local.set $sw (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))
+      (v128.store (local.get $p1) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a)) (f64x2.mul (local.get $vs12) (local.get $sw))))
+      (local.set $a (v128.load (local.get $p2)))
+      (local.set $sw (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))
+      (v128.store (local.get $p2) (f64x2.add (f64x2.mul (local.get $vc) (local.get $a)) (f64x2.mul (local.get $vs12) (local.get $sw))))
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_sub0110_f64", 4, "",
+    {
+      locals: "(local $p2 i32) (local $a0 v128) (local $a1 v128) (local $s0 v128) (local $s1 v128) (local $u00r v128) (local $u00i v128) (local $u01r v128) (local $u01i v128) (local $u10r v128) (local $u10i v128) (local $u11r v128) (local $u11i v128)",
+      body: `
+        (local.set $u00r (f64x2.splat (f64.load (i32.const ${HDR_MAT}))))
+        (local.set $u00i (f64x2.replace_lane 0 (f64x2.splat (f64.load offset=8 (i32.const ${HDR_MAT}))) (f64.neg (f64.load offset=8 (i32.const ${HDR_MAT})))))
+        (local.set $u01r (f64x2.splat (f64.load offset=16 (i32.const ${HDR_MAT}))))
+        (local.set $u01i (f64x2.replace_lane 0 (f64x2.splat (f64.load offset=24 (i32.const ${HDR_MAT}))) (f64.neg (f64.load offset=24 (i32.const ${HDR_MAT})))))
+        (local.set $u10r (f64x2.splat (f64.load offset=32 (i32.const ${HDR_MAT}))))
+        (local.set $u10i (f64x2.replace_lane 0 (f64x2.splat (f64.load offset=40 (i32.const ${HDR_MAT}))) (f64.neg (f64.load offset=40 (i32.const ${HDR_MAT})))))
+        (local.set $u11r (f64x2.splat (f64.load offset=48 (i32.const ${HDR_MAT}))))
+        (local.set $u11i (f64x2.replace_lane 0 (f64x2.splat (f64.load offset=56 (i32.const ${HDR_MAT}))) (f64.neg (f64.load offset=56 (i32.const ${HDR_MAT})))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $a0 (v128.load (local.get $p1)))
+      (local.set $a1 (v128.load (local.get $p2)))
+      (local.set $s0 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a0) (local.get $a0)))
+      (local.set $s1 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a1) (local.get $a1)))
+      (v128.store (local.get $p1)
+        (f64x2.add
+          ${simdCMulPre("(local.get $a0)", "(local.get $s0)", "(local.get $u00r)", "(local.get $u00i)")}
+          ${simdCMulPre("(local.get $a1)", "(local.get $s1)", "(local.get $u01r)", "(local.get $u01i)")}))
+      (v128.store (local.get $p2)
+        (f64x2.add
+          ${simdCMulPre("(local.get $a0)", "(local.get $s0)", "(local.get $u10r)", "(local.get $u10i)")}
+          ${simdCMulPre("(local.get $a1)", "(local.get $s1)", "(local.get $u11r)", "(local.get $u11i)")}))
     `
   )}
 
@@ -581,10 +766,9 @@ function buildWat({ simd, shared }) {
   )
 
   (func (export "apply_controlled_u2x2_f64") (param $dataPtr i32) (param $totalQ i32) (param $onesMask i32) (param $tgtMask i32) (param $startK i32) (param $endK i32)
-    (local $k i32)
-    (local $base i32)
-    (local $p0 i32)
-    (local $p1 i32)
+    (local $k i32) (local $base i32) (local $p0 i32) (local $p1 i32)
+    (local $qLo i32) (local $qHi i32) (local $loMask i32) (local $hiMask i32) (local $qLoStride i32)
+    (local $rem i32) (local $chunk i32) (local $pEnd i32) (local $tgtB i32)
     (local $a0 v128) (local $a1 v128) (local $s0 v128) (local $s1 v128)
     (local $u00r v128) (local $u00i v128) (local $u01r v128) (local $u01i v128)
     (local $u10r v128) (local $u10i v128) (local $u11r v128) (local $u11i v128)
@@ -596,6 +780,51 @@ function buildWat({ simd, shared }) {
     (local.set $u10i (f64x2.replace_lane 0 (f64x2.splat (f64.load offset=40 (i32.const ${HDR_MAT}))) (f64.neg (f64.load offset=40 (i32.const ${HDR_MAT})))))
     (local.set $u11r (f64x2.splat (f64.load offset=48 (i32.const ${HDR_MAT}))))
     (local.set $u11i (f64x2.replace_lane 0 (f64x2.splat (f64.load offset=56 (i32.const ${HDR_MAT}))) (f64.neg (f64.load offset=56 (i32.const ${HDR_MAT})))))
+    (if (i32.eq (local.get $totalQ) (i32.const 2))
+      (then
+        (local.set $qLo (i32.load (i32.const ${HDR_SORTED_Q})))
+        (local.set $qHi (i32.load offset=4 (i32.const ${HDR_SORTED_Q})))
+        (local.set $qLoStride (i32.shl (i32.const 1) (local.get $qLo)))
+        (local.set $loMask (i32.sub (local.get $qLoStride) (i32.const 1)))
+        (local.set $hiMask (i32.xor (i32.const -1) (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1))))
+        (local.set $tgtB (i32.shl (local.get $tgtMask) (i32.const 4)))
+        (local.set $k (local.get $startK))
+        (block $c2_done
+          (loop $c2_outer
+            (br_if $c2_done (i32.ge_u (local.get $k) (local.get $endK)))
+            (local.set $rem (i32.sub (local.get $qLoStride) (i32.and (local.get $k) (local.get $loMask))))
+            (local.set $chunk (i32.sub (local.get $endK) (local.get $k)))
+            (if (i32.lt_u (local.get $rem) (local.get $chunk)) (then (local.set $chunk (local.get $rem))))
+            (local.set $base (i32.or (i32.or (i32.shl (i32.and (local.get $k) (local.get $hiMask)) (i32.const 2)) (i32.shl (i32.and (local.get $k) (i32.xor (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1)) (local.get $loMask))) (i32.const 1))) (i32.or (i32.and (local.get $k) (local.get $loMask)) (local.get $onesMask))))
+            (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 4))))
+            (local.set $pEnd (i32.add (local.get $p0) (i32.shl (local.get $chunk) (i32.const 4))))
+            (block $c2_in_done
+              (loop $c2_in
+                (br_if $c2_in_done (i32.ge_u (local.get $p0) (local.get $pEnd)))
+                (local.set $p1 (i32.add (local.get $p0) (local.get $tgtB)))
+                (local.set $a0 (v128.load (local.get $p0)))
+                (local.set $a1 (v128.load (local.get $p1)))
+                (local.set $s0 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a0) (local.get $a0)))
+                (local.set $s1 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a1) (local.get $a1)))
+                (v128.store (local.get $p0)
+                  (f64x2.add
+                    ${simdCMulPre("(local.get $a0)", "(local.get $s0)", "(local.get $u00r)", "(local.get $u00i)")}
+                    ${simdCMulPre("(local.get $a1)", "(local.get $s1)", "(local.get $u01r)", "(local.get $u01i)")}))
+                (v128.store (local.get $p1)
+                  (f64x2.add
+                    ${simdCMulPre("(local.get $a0)", "(local.get $s0)", "(local.get $u10r)", "(local.get $u10i)")}
+                    ${simdCMulPre("(local.get $a1)", "(local.get $s1)", "(local.get $u11r)", "(local.get $u11i)")}))
+                (local.set $p0 (i32.add (local.get $p0) (i32.const 16)))
+                (br $c2_in)
+              )
+            )
+            (local.set $k (i32.add (local.get $k) (local.get $chunk)))
+            (br $c2_outer)
+          )
+        )
+        (return)
+      )
+    )
     (local.set $k (local.get $startK))
     (block $done
       (loop $loop
@@ -687,6 +916,11 @@ function buildWat({ simd, shared }) {
     (local $r i32)
     (local $c i32)
     (local $base i32)
+    (local $s0Stride i32)
+    (local $s0Mask i32)
+    (local $rem i32)
+    (local $chunk i32)
+    (local $cIdx i32)
     (local $p i32)
     (local $expPtr i32)
     (local $scrPtr i32)
@@ -695,6 +929,8 @@ function buildWat({ simd, shared }) {
     (local $acc v128)
     (local.set $dim (i32.shl (i32.const 1) (local.get $kQubits)))
     (local.set $entries (i32.mul (local.get $dim) (local.get $dim)))
+    (local.set $s0Stride (i32.shl (i32.const 1) (i32.load (i32.const ${HDR_SORTED_Q}))))
+    (local.set $s0Mask (i32.sub (local.get $s0Stride) (i32.const 1)))
     ;; Expand mat into HDR_EXP_MAT unless pre-expanded by leader before barrier
     (if (i32.eqz (i32.load (i32.const ${HDR_PREEXP_FLAG})))
       (then
@@ -717,49 +953,61 @@ function buildWat({ simd, shared }) {
     (block $done
       (loop $loop
         (br_if $done (i32.ge_u (local.get $s) (local.get $endK)))
+        (local.set $rem (i32.sub (local.get $s0Stride) (i32.and (local.get $s) (local.get $s0Mask))))
+        (local.set $chunk (i32.sub (local.get $endK) (local.get $s)))
+        (if (i32.lt_u (local.get $rem) (local.get $chunk)) (then (local.set $chunk (local.get $rem))))
         (local.set $base (call $index0_sorted (local.get $kQubits) (local.get $s)))
-        ;; Load dim amplitudes and pre-shuffle into scratchPtr: [a_c, a_c_sw] (32 bytes per c)
-        (local.set $c (i32.const 0))
-        (block $ld_done
-          (loop $ld_loop
-            (br_if $ld_done (i32.ge_u (local.get $c) (local.get $dim)))
-            (local.set $p (i32.add (local.get $dataPtr)
-              (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $c) (i32.const 2))))) (i32.const 4))))
-            (local.set $scrPtr (i32.add (local.get $scratchPtr) (i32.shl (local.get $c) (i32.const 5))))
-            (local.set $a (v128.load (local.get $p)))
-            (v128.store (local.get $scrPtr) (local.get $a))
-            (v128.store offset=16 (local.get $scrPtr) (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))
-            (local.set $c (i32.add (local.get $c) (i32.const 1)))
-            (br $ld_loop)
-          )
-        )
-        ;; Matrix-vector multiply
-        (local.set $r (i32.const 0))
-        (block $row_done
-          (loop $row_loop
-            (br_if $row_done (i32.ge_u (local.get $r) (local.get $dim)))
-            (local.set $acc (v128.const f64x2 0.0 0.0))
-            (local.set $expPtr (i32.add (i32.const ${HDR_EXP_MAT}) (i32.shl (i32.mul (local.get $r) (local.get $dim)) (i32.const 5))))
+        (local.set $cIdx (i32.const 0))
+        (block $ch_done
+          (loop $ch_loop
+            (br_if $ch_done (i32.ge_u (local.get $cIdx) (local.get $chunk)))
+            ;; Load dim amplitudes and pre-shuffle into scratchPtr: [a_c, a_c_sw] (32 bytes per c)
             (local.set $c (i32.const 0))
-            (block $col_done
-              (loop $col_loop
-                (br_if $col_done (i32.ge_u (local.get $c) (local.get $dim)))
+            (block $ld_done
+              (loop $ld_loop
+                (br_if $ld_done (i32.ge_u (local.get $c) (local.get $dim)))
+                (local.set $p (i32.add (local.get $dataPtr)
+                  (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $c) (i32.const 2))))) (i32.const 4))))
                 (local.set $scrPtr (i32.add (local.get $scratchPtr) (i32.shl (local.get $c) (i32.const 5))))
-                (local.set $acc (f64x2.add (local.get $acc)
-                  ${simdCMulPre("(v128.load (local.get $scrPtr))", "(v128.load offset=16 (local.get $scrPtr))", "(v128.load (local.get $expPtr))", "(v128.load offset=16 (local.get $expPtr))")}))
-                (local.set $expPtr (i32.add (local.get $expPtr) (i32.const 32)))
+                (local.set $a (v128.load (local.get $p)))
+                (v128.store (local.get $scrPtr) (local.get $a))
+                (v128.store offset=16 (local.get $scrPtr) (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))
                 (local.set $c (i32.add (local.get $c) (i32.const 1)))
-                (br $col_loop)
+                (br $ld_loop)
               )
             )
-            (local.set $p (i32.add (local.get $dataPtr)
-              (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $r) (i32.const 2))))) (i32.const 4))))
-            (v128.store (local.get $p) (local.get $acc))
-            (local.set $r (i32.add (local.get $r) (i32.const 1)))
-            (br $row_loop)
+            ;; Matrix-vector multiply
+            (local.set $r (i32.const 0))
+            (block $row_done
+              (loop $row_loop
+                (br_if $row_done (i32.ge_u (local.get $r) (local.get $dim)))
+                (local.set $acc (v128.const f64x2 0.0 0.0))
+                (local.set $expPtr (i32.add (i32.const ${HDR_EXP_MAT}) (i32.shl (i32.mul (local.get $r) (local.get $dim)) (i32.const 5))))
+                (local.set $c (i32.const 0))
+                (block $col_done
+                  (loop $col_loop
+                    (br_if $col_done (i32.ge_u (local.get $c) (local.get $dim)))
+                    (local.set $scrPtr (i32.add (local.get $scratchPtr) (i32.shl (local.get $c) (i32.const 5))))
+                    (local.set $acc (f64x2.add (local.get $acc)
+                      ${simdCMulPre("(v128.load (local.get $scrPtr))", "(v128.load offset=16 (local.get $scrPtr))", "(v128.load (local.get $expPtr))", "(v128.load offset=16 (local.get $expPtr))")}))
+                    (local.set $expPtr (i32.add (local.get $expPtr) (i32.const 32)))
+                    (local.set $c (i32.add (local.get $c) (i32.const 1)))
+                    (br $col_loop)
+                  )
+                )
+                (local.set $p (i32.add (local.get $dataPtr)
+                  (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $r) (i32.const 2))))) (i32.const 4))))
+                (v128.store (local.get $p) (local.get $acc))
+                (local.set $r (i32.add (local.get $r) (i32.const 1)))
+                (br $row_loop)
+              )
+            )
+            (local.set $base (i32.add (local.get $base) (i32.const 1)))
+            (local.set $cIdx (i32.add (local.get $cIdx) (i32.const 1)))
+            (br $ch_loop)
           )
         )
-        (local.set $s (i32.add (local.get $s) (i32.const 1)))
+        (local.set $s (i32.add (local.get $s) (local.get $chunk)))
         (br $loop)
       )
     )
@@ -1465,35 +1713,21 @@ function buildWat({ simd, shared }) {
     )
   )
 
-  ;; Register-only 2-qubit (4x4) unitary kernel in f64x2 (zero scratch load/store overhead)
-  ${gen2QKernel("apply_mat_2q_f64", "",
+  ;; Register-only 2-qubit (4x4) unitary kernel in f64x2 (zero scratch & zero per-tuple matrix load overhead)
+  ${gen2QChunkedKernel("apply_mat_2q_f64", 4, "",
     {
-      locals: "(local $p2 i32) (local $p3 i32) (local $a0 v128) (local $a1 v128) (local $a2 v128) (local $a3 v128) (local $s0 v128) (local $s1 v128) (local $s2 v128) (local $s3 v128) (local $r i32) (local $ep i32) (local $im f64)",
-      body: `
-        (if (i32.eqz (i32.load (i32.const ${HDR_PREEXP_FLAG})))
-          (then
-            (local.set $r (i32.const 0))
-            (block $ex_done
-              (loop $ex_loop
-                (br_if $ex_done (i32.ge_u (local.get $r) (i32.const 16)))
-                (local.set $p0 (i32.add (i32.const ${HDR_MAT}) (i32.shl (local.get $r) (i32.const 4))))
-                (local.set $ep (i32.add (i32.const ${HDR_EXP_MAT}) (i32.shl (local.get $r) (i32.const 5))))
-                (local.set $im (f64.load offset=8 (local.get $p0)))
-                (v128.store (local.get $ep) (f64x2.splat (f64.load (local.get $p0))))
-                (v128.store offset=16 (local.get $ep) (f64x2.replace_lane 0 (f64x2.splat (local.get $im)) (f64.neg (local.get $im))))
-                (local.set $r (i32.add (local.get $r) (i32.const 1)))
-                (br $ex_loop)
-              )
-            )
-          )
-        )
-      `
+      locals: `(local $p2 i32) (local $p3 i32) (local $a0 v128) (local $a1 v128) (local $a2 v128) (local $a3 v128) (local $s0 v128) (local $s1 v128) (local $s2 v128) (local $s3 v128) ${Array.from({ length: 16 }, (_, idx) => `(local $mr${idx} v128) (local $mi${idx} v128)`).join(" ")} (local $im f64)`,
+      body: Array.from({ length: 16 }, (_, idx) => {
+        const off = HDR_MAT + idx * 16;
+        return `(local.set $mr${idx} (f64x2.splat (f64.load (i32.const ${off}))))
+        (local.set $im (f64.load (i32.const ${off + 8})))
+        (local.set $mi${idx} (f64x2.replace_lane 0 (f64x2.splat (local.get $im)) (f64.neg (local.get $im))))`;
+      }).join("\n        ")
     },
     `
-      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 4))))
-      (local.set $p1 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m0)) (i32.const 4))))
-      (local.set $p2 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m1)) (i32.const 4))))
-      (local.set $p3 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (i32.or (local.get $m0) (local.get $m1))) (i32.const 4))))
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $p3 (i32.add (local.get $p0) (local.get $m01B)))
       (local.set $a0 (v128.load (local.get $p0)))
       (local.set $a1 (v128.load (local.get $p1)))
       (local.set $a2 (v128.load (local.get $p2)))
@@ -1502,38 +1736,18 @@ function buildWat({ simd, shared }) {
       (local.set $s1 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a1) (local.get $a1)))
       (local.set $s2 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a2) (local.get $a2)))
       (local.set $s3 (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a3) (local.get $a3)))
-      (v128.store (local.get $p0)
+      ${[0, 1, 2, 3].map((row) => {
+        const ptr = row === 0 ? "$p0" : row === 1 ? "$p1" : row === 2 ? "$p2" : "$p3";
+        const b = row * 4;
+        return `(v128.store (local.get ${ptr})
         (f64x2.add
           (f64x2.add
-            ${simdCMulPre("(local.get $a0)", "(local.get $s0)", `(v128.load offset=${HDR_EXP_MAT} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 16} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a1)", "(local.get $s1)", `(v128.load offset=${HDR_EXP_MAT + 32} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 48} (i32.const 0))`)})
+            ${simdCMulPre("(local.get $a0)", "(local.get $s0)", `(local.get $mr${b})`, `(local.get $mi${b})`)}
+            ${simdCMulPre("(local.get $a1)", "(local.get $s1)", `(local.get $mr${b + 1})`, `(local.get $mi${b + 1})`)})
           (f64x2.add
-            ${simdCMulPre("(local.get $a2)", "(local.get $s2)", `(v128.load offset=${HDR_EXP_MAT + 64} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 80} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a3)", "(local.get $s3)", `(v128.load offset=${HDR_EXP_MAT + 96} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 112} (i32.const 0))`)})))
-      (v128.store (local.get $p1)
-        (f64x2.add
-          (f64x2.add
-            ${simdCMulPre("(local.get $a0)", "(local.get $s0)", `(v128.load offset=${HDR_EXP_MAT + 128} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 144} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a1)", "(local.get $s1)", `(v128.load offset=${HDR_EXP_MAT + 160} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 176} (i32.const 0))`)})
-          (f64x2.add
-            ${simdCMulPre("(local.get $a2)", "(local.get $s2)", `(v128.load offset=${HDR_EXP_MAT + 192} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 208} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a3)", "(local.get $s3)", `(v128.load offset=${HDR_EXP_MAT + 224} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 240} (i32.const 0))`)})))
-      (v128.store (local.get $p2)
-        (f64x2.add
-          (f64x2.add
-            ${simdCMulPre("(local.get $a0)", "(local.get $s0)", `(v128.load offset=${HDR_EXP_MAT + 256} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 272} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a1)", "(local.get $s1)", `(v128.load offset=${HDR_EXP_MAT + 288} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 304} (i32.const 0))`)})
-          (f64x2.add
-            ${simdCMulPre("(local.get $a2)", "(local.get $s2)", `(v128.load offset=${HDR_EXP_MAT + 320} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 336} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a3)", "(local.get $s3)", `(v128.load offset=${HDR_EXP_MAT + 352} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 368} (i32.const 0))`)})))
-      (v128.store (local.get $p3)
-        (f64x2.add
-          (f64x2.add
-            ${simdCMulPre("(local.get $a0)", "(local.get $s0)", `(v128.load offset=${HDR_EXP_MAT + 384} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 400} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a1)", "(local.get $s1)", `(v128.load offset=${HDR_EXP_MAT + 416} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 432} (i32.const 0))`)})
-          (f64x2.add
-            ${simdCMulPre("(local.get $a2)", "(local.get $s2)", `(v128.load offset=${HDR_EXP_MAT + 448} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 464} (i32.const 0))`)}
-            ${simdCMulPre("(local.get $a3)", "(local.get $s3)", `(v128.load offset=${HDR_EXP_MAT + 480} (i32.const 0))`, `(v128.load offset=${HDR_EXP_MAT + 496} (i32.const 0))`)})))
+            ${simdCMulPre("(local.get $a2)", "(local.get $s2)", `(local.get $mr${b + 2})`, `(local.get $mi${b + 2})`)}
+            ${simdCMulPre("(local.get $a3)", "(local.get $s3)", `(local.get $mr${b + 3})`, `(local.get $mi${b + 3})`)})))`;
+      }).join("\n      ")}
     `
   )}
 
@@ -1641,19 +1855,218 @@ function buildWat({ simd, shared }) {
     )
   )
 
+  ${gen2QChunkedKernel("apply_xx_f32", 3, "(param $c f64) (param $s f64)",
+    {
+      locals: "(local $p2 i32) (local $p3 i32) (local $vc v128) (local $vs v128) (local $sf f32) (local $a0 v128) (local $a1 v128) (local $a2 v128) (local $a3 v128) (local $s0 v128) (local $s1 v128) (local $s2 v128) (local $s3 v128)",
+      body: `
+        (local.set $vc (f32x4.splat (f32.demote_f64 (local.get $c))))
+        (local.set $sf (f32.demote_f64 (local.get $s)))
+        (local.set $vs (f32x4.replace_lane 3 (f32x4.replace_lane 1 (f32x4.splat (local.get $sf)) (f32.neg (local.get $sf))) (f32.neg (local.get $sf))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $p3 (i32.add (local.get $p0) (local.get $m01B)))
+      (local.set $a0 (v128.load64_zero (local.get $p0)))
+      (local.set $a3 (v128.load64_zero (local.get $p3)))
+      (local.set $s0 (i8x16.shuffle ${F32_SW_MASK} (local.get $a0) (local.get $a0)))
+      (local.set $s3 (i8x16.shuffle ${F32_SW_MASK} (local.get $a3) (local.get $a3)))
+      (v128.store64_lane 0 (local.get $p0) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a0)) (f32x4.mul (local.get $vs) (local.get $s3))))
+      (v128.store64_lane 0 (local.get $p3) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a3)) (f32x4.mul (local.get $vs) (local.get $s0))))
+      (local.set $a1 (v128.load64_zero (local.get $p1)))
+      (local.set $a2 (v128.load64_zero (local.get $p2)))
+      (local.set $s1 (i8x16.shuffle ${F32_SW_MASK} (local.get $a1) (local.get $a1)))
+      (local.set $s2 (i8x16.shuffle ${F32_SW_MASK} (local.get $a2) (local.get $a2)))
+      (v128.store64_lane 0 (local.get $p1) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a1)) (f32x4.mul (local.get $vs) (local.get $s2))))
+      (v128.store64_lane 0 (local.get $p2) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a2)) (f32x4.mul (local.get $vs) (local.get $s1))))
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_yy_f32", 3, "(param $c f64) (param $s f64)",
+    {
+      locals: "(local $p2 i32) (local $p3 i32) (local $vc v128) (local $vs03 v128) (local $vs12 v128) (local $sf f32) (local $a0 v128) (local $a1 v128) (local $a2 v128) (local $a3 v128) (local $s0 v128) (local $s1 v128) (local $s2 v128) (local $s3 v128)",
+      body: `
+        (local.set $vc (f32x4.splat (f32.demote_f64 (local.get $c))))
+        (local.set $sf (f32.demote_f64 (local.get $s)))
+        (local.set $vs03 (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $sf)) (f32.neg (local.get $sf))) (f32.neg (local.get $sf))))
+        (local.set $vs12 (f32x4.replace_lane 3 (f32x4.replace_lane 1 (f32x4.splat (local.get $sf)) (f32.neg (local.get $sf))) (f32.neg (local.get $sf))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $p3 (i32.add (local.get $p0) (local.get $m01B)))
+      (local.set $a0 (v128.load64_zero (local.get $p0)))
+      (local.set $a3 (v128.load64_zero (local.get $p3)))
+      (local.set $s0 (i8x16.shuffle ${F32_SW_MASK} (local.get $a0) (local.get $a0)))
+      (local.set $s3 (i8x16.shuffle ${F32_SW_MASK} (local.get $a3) (local.get $a3)))
+      (v128.store64_lane 0 (local.get $p0) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a0)) (f32x4.mul (local.get $vs03) (local.get $s3))))
+      (v128.store64_lane 0 (local.get $p3) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a3)) (f32x4.mul (local.get $vs03) (local.get $s0))))
+      (local.set $a1 (v128.load64_zero (local.get $p1)))
+      (local.set $a2 (v128.load64_zero (local.get $p2)))
+      (local.set $s1 (i8x16.shuffle ${F32_SW_MASK} (local.get $a1) (local.get $a1)))
+      (local.set $s2 (i8x16.shuffle ${F32_SW_MASK} (local.get $a2) (local.get $a2)))
+      (v128.store64_lane 0 (local.get $p1) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a1)) (f32x4.mul (local.get $vs12) (local.get $s2))))
+      (v128.store64_lane 0 (local.get $p2) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a2)) (f32x4.mul (local.get $vs12) (local.get $s1))))
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_zz_f32", 3, "(param $c f64) (param $s f64)",
+    {
+      locals: "(local $p2 i32) (local $p3 i32) (local $vc v128) (local $vs03 v128) (local $vs12 v128) (local $sf f32) (local $a v128) (local $sw v128)",
+      body: `
+        (local.set $vc (f32x4.splat (f32.demote_f64 (local.get $c))))
+        (local.set $sf (f32.demote_f64 (local.get $s)))
+        (local.set $vs03 (f32x4.replace_lane 3 (f32x4.replace_lane 1 (f32x4.splat (local.get $sf)) (f32.neg (local.get $sf))) (f32.neg (local.get $sf))))
+        (local.set $vs12 (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $sf)) (f32.neg (local.get $sf))) (f32.neg (local.get $sf))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $p3 (i32.add (local.get $p0) (local.get $m01B)))
+      (local.set $a (v128.load64_zero (local.get $p0)))
+      (local.set $sw (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)))
+      (v128.store64_lane 0 (local.get $p0) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a)) (f32x4.mul (local.get $vs03) (local.get $sw))))
+      (local.set $a (v128.load64_zero (local.get $p3)))
+      (local.set $sw (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)))
+      (v128.store64_lane 0 (local.get $p3) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a)) (f32x4.mul (local.get $vs03) (local.get $sw))))
+      (local.set $a (v128.load64_zero (local.get $p1)))
+      (local.set $sw (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)))
+      (v128.store64_lane 0 (local.get $p1) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a)) (f32x4.mul (local.get $vs12) (local.get $sw))))
+      (local.set $a (v128.load64_zero (local.get $p2)))
+      (local.set $sw (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)))
+      (v128.store64_lane 0 (local.get $p2) (f32x4.add (f32x4.mul (local.get $vc) (local.get $a)) (f32x4.mul (local.get $vs12) (local.get $sw))))
+    `
+  )}
+
+  ${gen2QChunkedKernel("apply_sub0110_f32", 3, "",
+    {
+      locals: "(local $p2 i32) (local $a0 v128) (local $a1 v128) (local $s0 v128) (local $s1 v128) (local $v00r v128) (local $v00i v128) (local $v01r v128) (local $v01i v128) (local $v10r v128) (local $v10i v128) (local $v11r v128) (local $v11i v128) (local $im f32)",
+      body: `
+        (local.set $v00r (f32x4.splat (f32.demote_f64 (f64.load (i32.const ${HDR_MAT})))))
+        (local.set $im (f32.demote_f64 (f64.load offset=8 (i32.const ${HDR_MAT}))))
+        (local.set $v00i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+        (local.set $v01r (f32x4.splat (f32.demote_f64 (f64.load offset=16 (i32.const ${HDR_MAT})))))
+        (local.set $im (f32.demote_f64 (f64.load offset=24 (i32.const ${HDR_MAT}))))
+        (local.set $v01i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+        (local.set $v10r (f32x4.splat (f32.demote_f64 (f64.load offset=32 (i32.const ${HDR_MAT})))))
+        (local.set $im (f32.demote_f64 (f64.load offset=40 (i32.const ${HDR_MAT}))))
+        (local.set $v10i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+        (local.set $v11r (f32x4.splat (f32.demote_f64 (f64.load offset=48 (i32.const ${HDR_MAT})))))
+        (local.set $im (f32.demote_f64 (f64.load offset=56 (i32.const ${HDR_MAT}))))
+        (local.set $v11i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+      `
+    },
+    `
+      (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+      (local.set $p2 (i32.add (local.get $p0) (local.get $m1B)))
+      (local.set $a0 (v128.load64_zero (local.get $p1)))
+      (local.set $a1 (v128.load64_zero (local.get $p2)))
+      (local.set $s0 (i8x16.shuffle ${F32_SW_MASK} (local.get $a0) (local.get $a0)))
+      (local.set $s1 (i8x16.shuffle ${F32_SW_MASK} (local.get $a1) (local.get $a1)))
+      (v128.store64_lane 0 (local.get $p1)
+        (f32x4.add
+          ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v00r)", "(local.get $v00i)")}
+          ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v01r)", "(local.get $v01i)")}))
+      (v128.store64_lane 0 (local.get $p2)
+        (f32x4.add
+          ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v10r)", "(local.get $v10i)")}
+          ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v11r)", "(local.get $v11i)")}))
+    `
+  )}
+
   (func (export "apply_controlled_u2x2_f32") (param $dataPtr i32) (param $totalQ i32) (param $onesMask i32) (param $tgtMask i32) (param $startK i32) (param $endK i32)
     (local $k i32) (local $base i32) (local $p0 i32) (local $p1 i32)
-    (local $u00r f32) (local $u00i f32) (local $u01r f32) (local $u01i f32)
-    (local $u10r f32) (local $u10i f32) (local $u11r f32) (local $u11i f32)
-    (local $r0 f32) (local $i0s f32) (local $r1 f32) (local $i1s f32)
-    (local.set $u00r (f32.demote_f64 (f64.load (i32.const ${HDR_MAT}))))
-    (local.set $u00i (f32.demote_f64 (f64.load offset=8 (i32.const ${HDR_MAT}))))
-    (local.set $u01r (f32.demote_f64 (f64.load offset=16 (i32.const ${HDR_MAT}))))
-    (local.set $u01i (f32.demote_f64 (f64.load offset=24 (i32.const ${HDR_MAT}))))
-    (local.set $u10r (f32.demote_f64 (f64.load offset=32 (i32.const ${HDR_MAT}))))
-    (local.set $u10i (f32.demote_f64 (f64.load offset=40 (i32.const ${HDR_MAT}))))
-    (local.set $u11r (f32.demote_f64 (f64.load offset=48 (i32.const ${HDR_MAT}))))
-    (local.set $u11i (f32.demote_f64 (f64.load offset=56 (i32.const ${HDR_MAT}))))
+    (local $qLo i32) (local $qHi i32) (local $loMask i32) (local $hiMask i32) (local $midMask i32) (local $qLoStride i32)
+    (local $rem i32) (local $chunk i32) (local $pEnd i32) (local $tgtB i32)
+    (local $a0 v128) (local $a1 v128) (local $s0 v128) (local $s1 v128)
+    (local $v00r v128) (local $v00i v128) (local $v01r v128) (local $v01i v128)
+    (local $v10r v128) (local $v10i v128) (local $v11r v128) (local $v11i v128)
+    (local $im f32)
+    (local.set $v00r (f32x4.splat (f32.demote_f64 (f64.load (i32.const ${HDR_MAT})))))
+    (local.set $im (f32.demote_f64 (f64.load offset=8 (i32.const ${HDR_MAT}))))
+    (local.set $v00i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+    (local.set $v01r (f32x4.splat (f32.demote_f64 (f64.load offset=16 (i32.const ${HDR_MAT})))))
+    (local.set $im (f32.demote_f64 (f64.load offset=24 (i32.const ${HDR_MAT}))))
+    (local.set $v01i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+    (local.set $v10r (f32x4.splat (f32.demote_f64 (f64.load offset=32 (i32.const ${HDR_MAT})))))
+    (local.set $im (f32.demote_f64 (f64.load offset=40 (i32.const ${HDR_MAT}))))
+    (local.set $v10i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+    (local.set $v11r (f32x4.splat (f32.demote_f64 (f64.load offset=48 (i32.const ${HDR_MAT})))))
+    (local.set $im (f32.demote_f64 (f64.load offset=56 (i32.const ${HDR_MAT}))))
+    (local.set $v11i (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $im)) (f32.neg (local.get $im))) (f32.neg (local.get $im))))
+    (if (i32.eq (local.get $totalQ) (i32.const 2))
+      (then
+        (local.set $qLo (i32.load (i32.const ${HDR_SORTED_Q})))
+        (local.set $qHi (i32.load offset=4 (i32.const ${HDR_SORTED_Q})))
+        (local.set $qLoStride (i32.shl (i32.const 1) (local.get $qLo)))
+        (local.set $loMask (i32.sub (local.get $qLoStride) (i32.const 1)))
+        (local.set $midMask (i32.xor (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1)) (local.get $loMask)))
+        (local.set $hiMask (i32.xor (i32.const -1) (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1))))
+        (local.set $tgtB (i32.shl (local.get $tgtMask) (i32.const 3)))
+        (local.set $k (local.get $startK))
+        (block $c2_done
+          (loop $c2_outer
+            (br_if $c2_done (i32.ge_u (local.get $k) (local.get $endK)))
+            (local.set $rem (i32.sub (local.get $qLoStride) (i32.and (local.get $k) (local.get $loMask))))
+            (local.set $chunk (i32.sub (local.get $endK) (local.get $k)))
+            (if (i32.lt_u (local.get $rem) (local.get $chunk)) (then (local.set $chunk (local.get $rem))))
+            (local.set $base (i32.or (i32.or (i32.shl (i32.and (local.get $k) (local.get $hiMask)) (i32.const 2)) (i32.shl (i32.and (local.get $k) (local.get $midMask)) (i32.const 1))) (i32.or (local.get $onesMask) (i32.and (local.get $k) (local.get $loMask)))))
+            (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 3))))
+            (local.set $pEnd (i32.add (local.get $p0) (i32.shl (local.get $chunk) (i32.const 3))))
+            (if (i32.gt_u (local.get $qLo) (i32.const 0))
+              (then
+                (block $c2_p_done
+                  (loop $c2_p
+                    (br_if $c2_p_done (i32.gt_u (i32.add (local.get $p0) (i32.const 16)) (local.get $pEnd)))
+                    (local.set $p1 (i32.add (local.get $p0) (local.get $tgtB)))
+                    (local.set $a0 (v128.load (local.get $p0)))
+                    (local.set $a1 (v128.load (local.get $p1)))
+                    (local.set $s0 (i8x16.shuffle ${F32_SW_MASK} (local.get $a0) (local.get $a0)))
+                    (local.set $s1 (i8x16.shuffle ${F32_SW_MASK} (local.get $a1) (local.get $a1)))
+                    (v128.store (local.get $p0)
+                      (f32x4.add
+                        ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v00r)", "(local.get $v00i)")}
+                        ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v01r)", "(local.get $v01i)")}))
+                    (v128.store (local.get $p1)
+                      (f32x4.add
+                        ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v10r)", "(local.get $v10i)")}
+                        ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v11r)", "(local.get $v11i)")}))
+                    (local.set $p0 (i32.add (local.get $p0) (i32.const 16)))
+                    (br $c2_p)
+                  )
+                )
+              )
+            )
+            (block $c2_t_done
+              (loop $c2_t
+                (br_if $c2_t_done (i32.ge_u (local.get $p0) (local.get $pEnd)))
+                (local.set $p1 (i32.add (local.get $p0) (local.get $tgtB)))
+                (local.set $a0 (v128.load64_zero (local.get $p0)))
+                (local.set $a1 (v128.load64_zero (local.get $p1)))
+                (local.set $s0 (i8x16.shuffle ${F32_SW_MASK} (local.get $a0) (local.get $a0)))
+                (local.set $s1 (i8x16.shuffle ${F32_SW_MASK} (local.get $a1) (local.get $a1)))
+                (v128.store64_lane 0 (local.get $p0)
+                  (f32x4.add
+                    ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v00r)", "(local.get $v00i)")}
+                    ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v01r)", "(local.get $v01i)")}))
+                (v128.store64_lane 0 (local.get $p1)
+                  (f32x4.add
+                    ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v10r)", "(local.get $v10i)")}
+                    ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v11r)", "(local.get $v11i)")}))
+                (local.set $p0 (i32.add (local.get $p0) (i32.const 8)))
+                (br $c2_t)
+              )
+            )
+            (local.set $k (i32.add (local.get $k) (local.get $chunk)))
+            (br $c2_outer)
+          )
+        )
+        (return)
+      )
+    )
     (local.set $k (local.get $startK))
     (block $done
       (loop $loop
@@ -1661,14 +2074,18 @@ function buildWat({ simd, shared }) {
         (local.set $base (i32.or (call $index0_sorted (local.get $totalQ) (local.get $k)) (local.get $onesMask)))
         (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 3))))
         (local.set $p1 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $tgtMask)) (i32.const 3))))
-        (local.set $r0 (f32.load (local.get $p0)))
-        (local.set $i0s (f32.load offset=4 (local.get $p0)))
-        (local.set $r1 (f32.load (local.get $p1)))
-        (local.set $i1s (f32.load offset=4 (local.get $p1)))
-        (f32.store (local.get $p0) (f32.add (f32.sub (f32.mul (local.get $u00r) (local.get $r0)) (f32.mul (local.get $u00i) (local.get $i0s))) (f32.sub (f32.mul (local.get $u01r) (local.get $r1)) (f32.mul (local.get $u01i) (local.get $i1s)))))
-        (f32.store offset=4 (local.get $p0) (f32.add (f32.add (f32.mul (local.get $u00r) (local.get $i0s)) (f32.mul (local.get $u00i) (local.get $r0))) (f32.add (f32.mul (local.get $u01r) (local.get $i1s)) (f32.mul (local.get $u01i) (local.get $r1)))))
-        (f32.store (local.get $p1) (f32.add (f32.sub (f32.mul (local.get $u10r) (local.get $r0)) (f32.mul (local.get $u10i) (local.get $i0s))) (f32.sub (f32.mul (local.get $u11r) (local.get $r1)) (f32.mul (local.get $u11i) (local.get $i1s)))))
-        (f32.store offset=4 (local.get $p1) (f32.add (f32.add (f32.mul (local.get $u10r) (local.get $i0s)) (f32.mul (local.get $u10i) (local.get $r0))) (f32.add (f32.mul (local.get $u11r) (local.get $i1s)) (f32.mul (local.get $u11i) (local.get $r1)))))
+        (local.set $a0 (v128.load64_zero (local.get $p0)))
+        (local.set $a1 (v128.load64_zero (local.get $p1)))
+        (local.set $s0 (i8x16.shuffle ${F32_SW_MASK} (local.get $a0) (local.get $a0)))
+        (local.set $s1 (i8x16.shuffle ${F32_SW_MASK} (local.get $a1) (local.get $a1)))
+        (v128.store64_lane 0 (local.get $p0)
+          (f32x4.add
+            ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v00r)", "(local.get $v00i)")}
+            ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v01r)", "(local.get $v01i)")}))
+        (v128.store64_lane 0 (local.get $p1)
+          (f32x4.add
+            ${simdCMulF32Pre("(local.get $a0)", "(local.get $s0)", "(local.get $v10r)", "(local.get $v10i)")}
+            ${simdCMulF32Pre("(local.get $a1)", "(local.get $s1)", "(local.get $v11r)", "(local.get $v11i)")}))
         (local.set $k (i32.add (local.get $k) (i32.const 1)))
         (br $loop)
       )
@@ -1807,13 +2224,16 @@ function buildWat({ simd, shared }) {
     )
   )
 
-  ;; General N-qubit unitary matrix in f32x4 (up to k=4 -> dim=16, 256 entries; pairs s & s+1 when sortedQ[0] >= 1)
+  ;; General N-qubit unitary matrix in f32x4 (chunked by sortedQ[0] & pairs s & s+1 when sortedQ[0] >= 1)
   (func (export "apply_mat_n_f32") (param $dataPtr i32) (param $kQubits i32) (param $scratchPtr i32) (param $startK i32) (param $endK i32)
     (local $dim i32) (local $entries i32) (local $s i32) (local $r i32) (local $c i32) (local $base i32)
+    (local $s0Stride i32) (local $s0Mask i32) (local $rem i32) (local $chunk i32) (local $cIdx i32)
     (local $p i32) (local $expPtr i32) (local $scrPtr i32) (local $canPair i32) (local $paired i32)
     (local $a v128) (local $acc v128)
     (local.set $dim (i32.shl (i32.const 1) (local.get $kQubits)))
     (local.set $entries (i32.mul (local.get $dim) (local.get $dim)))
+    (local.set $s0Stride (i32.shl (i32.const 1) (i32.load (i32.const ${HDR_SORTED_Q}))))
+    (local.set $s0Mask (i32.sub (local.get $s0Stride) (i32.const 1)))
     (if (i32.eqz (i32.load (i32.const ${HDR_PREEXP_FLAG})))
       (then (call $expand_mat_f32_fn (local.get $entries)))
     )
@@ -1822,59 +2242,73 @@ function buildWat({ simd, shared }) {
     (block $done
       (loop $loop
         (br_if $done (i32.ge_u (local.get $s) (local.get $endK)))
+        (local.set $rem (i32.sub (local.get $s0Stride) (i32.and (local.get $s) (local.get $s0Mask))))
+        (local.set $chunk (i32.sub (local.get $endK) (local.get $s)))
+        (if (i32.lt_u (local.get $rem) (local.get $chunk)) (then (local.set $chunk (local.get $rem))))
         (local.set $base (call $index0_sorted (local.get $kQubits) (local.get $s)))
-        (local.set $paired
-          (i32.and (local.get $canPair)
-            (i32.and (i32.eqz (i32.and (local.get $s) (i32.const 1))) (i32.lt_u (i32.add (local.get $s) (i32.const 1)) (local.get $endK)))))
-        (local.set $c (i32.const 0))
-        (block $ld_done
-          (loop $ld_loop
-            (br_if $ld_done (i32.ge_u (local.get $c) (local.get $dim)))
-            (local.set $p (i32.add (local.get $dataPtr)
-              (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $c) (i32.const 2))))) (i32.const 3))))
-            (local.set $scrPtr (i32.add (local.get $scratchPtr) (i32.shl (local.get $c) (i32.const 5))))
-            (if (local.get $paired)
-              (then (local.set $a (v128.load (local.get $p))))
-              (else (local.set $a (v128.load64_zero (local.get $p))))
-            )
-            (v128.store (local.get $scrPtr) (local.get $a))
-            (v128.store offset=16 (local.get $scrPtr) (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)))
-            (local.set $c (i32.add (local.get $c) (i32.const 1)))
-            (br $ld_loop)
-          )
-        )
-        (local.set $r (i32.const 0))
-        (block $row_done
-          (loop $row_loop
-            (br_if $row_done (i32.ge_u (local.get $r) (local.get $dim)))
-            (local.set $acc (v128.const f32x4 0.0 0.0 0.0 0.0))
-            (local.set $expPtr (i32.add (i32.const ${HDR_EXP_MAT}) (i32.shl (i32.mul (local.get $r) (local.get $dim)) (i32.const 5))))
+        (local.set $cIdx (i32.const 0))
+        (block $ch_done
+          (loop $ch_loop
+            (br_if $ch_done (i32.ge_u (local.get $cIdx) (local.get $chunk)))
+            (local.set $paired
+              (i32.and (local.get $canPair) (i32.le_u (i32.add (local.get $cIdx) (i32.const 2)) (local.get $chunk))))
             (local.set $c (i32.const 0))
-            (block $col_done
-              (loop $col_loop
-                (br_if $col_done (i32.ge_u (local.get $c) (local.get $dim)))
+            (block $ld_done
+              (loop $ld_loop
+                (br_if $ld_done (i32.ge_u (local.get $c) (local.get $dim)))
+                (local.set $p (i32.add (local.get $dataPtr)
+                  (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $c) (i32.const 2))))) (i32.const 3))))
                 (local.set $scrPtr (i32.add (local.get $scratchPtr) (i32.shl (local.get $c) (i32.const 5))))
-                (local.set $acc (f32x4.add (local.get $acc)
-                  ${simdCMulF32Pre("(v128.load (local.get $scrPtr))", "(v128.load offset=16 (local.get $scrPtr))", "(v128.load (local.get $expPtr))", "(v128.load offset=16 (local.get $expPtr))")}))
-                (local.set $expPtr (i32.add (local.get $expPtr) (i32.const 32)))
+                (if (local.get $paired)
+                  (then (local.set $a (v128.load (local.get $p))))
+                  (else (local.set $a (v128.load64_zero (local.get $p))))
+                )
+                (v128.store (local.get $scrPtr) (local.get $a))
+                (v128.store offset=16 (local.get $scrPtr) (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)))
                 (local.set $c (i32.add (local.get $c) (i32.const 1)))
-                (br $col_loop)
+                (br $ld_loop)
               )
             )
-            (local.set $p (i32.add (local.get $dataPtr)
-              (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $r) (i32.const 2))))) (i32.const 3))))
-            (if (local.get $paired)
-              (then (v128.store (local.get $p) (local.get $acc)))
-              (else (i64.store (local.get $p) (i64x2.extract_lane 0 (local.get $acc))))
+            (local.set $r (i32.const 0))
+            (block $row_done
+              (loop $row_loop
+                (br_if $row_done (i32.ge_u (local.get $r) (local.get $dim)))
+                (local.set $acc (v128.const f32x4 0.0 0.0 0.0 0.0))
+                (local.set $expPtr (i32.add (i32.const ${HDR_EXP_MAT}) (i32.shl (i32.mul (local.get $r) (local.get $dim)) (i32.const 5))))
+                (local.set $c (i32.const 0))
+                (block $col_done
+                  (loop $col_loop
+                    (br_if $col_done (i32.ge_u (local.get $c) (local.get $dim)))
+                    (local.set $scrPtr (i32.add (local.get $scratchPtr) (i32.shl (local.get $c) (i32.const 5))))
+                    (local.set $acc (f32x4.add (local.get $acc)
+                      ${simdCMulF32Pre("(v128.load (local.get $scrPtr))", "(v128.load offset=16 (local.get $scrPtr))", "(v128.load (local.get $expPtr))", "(v128.load offset=16 (local.get $expPtr))")}))
+                    (local.set $expPtr (i32.add (local.get $expPtr) (i32.const 32)))
+                    (local.set $c (i32.add (local.get $c) (i32.const 1)))
+                    (br $col_loop)
+                  )
+                )
+                (local.set $p (i32.add (local.get $dataPtr)
+                  (i32.shl (i32.or (local.get $base) (i32.load (i32.add (i32.const ${HDR_OFFSETS}) (i32.shl (local.get $r) (i32.const 2))))) (i32.const 3))))
+                (if (local.get $paired)
+                  (then (v128.store (local.get $p) (local.get $acc)))
+                  (else (i64.store (local.get $p) (i64x2.extract_lane 0 (local.get $acc))))
+                )
+                (local.set $r (i32.add (local.get $r) (i32.const 1)))
+                (br $row_loop)
+              )
             )
-            (local.set $r (i32.add (local.get $r) (i32.const 1)))
-            (br $row_loop)
+            (if (local.get $paired)
+              (then
+                (local.set $base (i32.add (local.get $base) (i32.const 2)))
+                (local.set $cIdx (i32.add (local.get $cIdx) (i32.const 2))))
+              (else
+                (local.set $base (i32.add (local.get $base) (i32.const 1)))
+                (local.set $cIdx (i32.add (local.get $cIdx) (i32.const 1))))
+            )
+            (br $ch_loop)
           )
         )
-        (if (local.get $paired)
-          (then (local.set $s (i32.add (local.get $s) (i32.const 2))))
-          (else (local.set $s (i32.add (local.get $s) (i32.const 1))))
-        )
+        (local.set $s (i32.add (local.get $s) (local.get $chunk)))
         (br $loop)
       )
     )
@@ -1984,6 +2418,872 @@ function buildWat({ simd, shared }) {
       )
     )
   )
+
+  ${gen2QKernel(
+    "dm_depolarize1q_f64",
+    "(param $kDiag f64) (param $kCross f64) (param $kOff f64)",
+    {
+      locals: "(local $vk1 v128) (local $vk2 v128) (local $vkOff v128) (local $a00 v128) (local $a11 v128) (local $p01 i32) (local $p11 i32)",
+      body: `
+        (local.set $vk1 (f64x2.splat (local.get $kDiag)))
+        (local.set $vk2 (f64x2.splat (local.get $kCross)))
+        (local.set $vkOff (f64x2.splat (local.get $kOff)))`
+    },
+    `
+      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 4))))
+      (local.set $p1 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m0)) (i32.const 4))))
+      (local.set $p01 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m1)) (i32.const 4))))
+      (local.set $p11 (i32.add (local.get $dataPtr) (i32.shl (i32.or (i32.or (local.get $base) (local.get $m0)) (local.get $m1)) (i32.const 4))))
+      (local.set $a00 (v128.load (local.get $p0)))
+      (local.set $a11 (v128.load (local.get $p11)))
+      (v128.store (local.get $p0) (f64x2.add (f64x2.mul (local.get $a00) (local.get $vk1)) (f64x2.mul (local.get $a11) (local.get $vk2))))
+      (v128.store (local.get $p11) (f64x2.add (f64x2.mul (local.get $a11) (local.get $vk1)) (f64x2.mul (local.get $a00) (local.get $vk2))))
+      (v128.store (local.get $p1) (f64x2.mul (v128.load (local.get $p1)) (local.get $vkOff)))
+      (v128.store (local.get $p01) (f64x2.mul (v128.load (local.get $p01)) (local.get $vkOff)))`
+  )}
+
+  (func (export "dm_depolarize1q_f32") (param $dataPtr i32) (param $q0 i32) (param $q1 i32) (param $kDiag f64) (param $kCross f64) (param $kOff f64) (param $startK i32) (param $endK i32)
+    (local $qLo i32) (local $qHi i32) (local $loMask i32) (local $midMask i32) (local $hiMask i32) (local $qLoStride i32)
+    (local $m0 i32) (local $m1 i32) (local $m0B i32) (local $m1B i32) (local $m01B i32)
+    (local $k i32) (local $rem i32) (local $chunk i32) (local $base i32)
+    (local $p0 i32) (local $pEnd i32) (local $p1 i32) (local $p01 i32) (local $p11 i32)
+    (local $vk1 v128) (local $vk2 v128) (local $vkOff v128) (local $a00 v128) (local $a11 v128)
+    (local.set $vk1 (f32x4.splat (f32.demote_f64 (local.get $kDiag))))
+    (local.set $vk2 (f32x4.splat (f32.demote_f64 (local.get $kCross))))
+    (local.set $vkOff (f32x4.splat (f32.demote_f64 (local.get $kOff))))
+    (if (i32.lt_u (local.get $q0) (local.get $q1))
+      (then (local.set $qLo (local.get $q0)) (local.set $qHi (local.get $q1)))
+      (else (local.set $qLo (local.get $q1)) (local.set $qHi (local.get $q0)))
+    )
+    (local.set $qLoStride (i32.shl (i32.const 1) (local.get $qLo)))
+    (local.set $loMask (i32.sub (local.get $qLoStride) (i32.const 1)))
+    (local.set $midMask (i32.xor (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1)) (local.get $loMask)))
+    (local.set $hiMask (i32.xor (i32.const -1) (i32.sub (i32.shl (i32.const 1) (i32.sub (local.get $qHi) (i32.const 1))) (i32.const 1))))
+    (local.set $m0 (i32.shl (i32.const 1) (local.get $q0)))
+    (local.set $m1 (i32.shl (i32.const 1) (local.get $q1)))
+    (local.set $m0B (i32.shl (local.get $m0) (i32.const 3)))
+    (local.set $m1B (i32.shl (local.get $m1) (i32.const 3)))
+    (local.set $m01B (i32.or (local.get $m0B) (local.get $m1B)))
+    (local.set $k (local.get $startK))
+    (block $outer_done
+      (loop $outer_loop
+        (br_if $outer_done (i32.ge_u (local.get $k) (local.get $endK)))
+        (local.set $rem (i32.sub (local.get $qLoStride) (i32.and (local.get $k) (local.get $loMask))))
+        (local.set $chunk (i32.sub (local.get $endK) (local.get $k)))
+        (if (i32.lt_u (local.get $rem) (local.get $chunk)) (then (local.set $chunk (local.get $rem))))
+        (local.set $base
+          (i32.or
+            (i32.or
+              (i32.shl (i32.and (local.get $k) (local.get $hiMask)) (i32.const 2))
+              (i32.shl (i32.and (local.get $k) (local.get $midMask)) (i32.const 1)))
+            (i32.and (local.get $k) (local.get $loMask))))
+        (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 3))))
+        (local.set $pEnd (i32.add (local.get $p0) (i32.shl (local.get $chunk) (i32.const 3))))
+        (if (i32.gt_u (local.get $qLo) (i32.const 0))
+          (then
+            (block $p_done
+              (loop $p_loop
+                (br_if $p_done (i32.gt_u (i32.add (local.get $p0) (i32.const 16)) (local.get $pEnd)))
+                (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+                (local.set $p01 (i32.add (local.get $p0) (local.get $m1B)))
+                (local.set $p11 (i32.add (local.get $p0) (local.get $m01B)))
+                (local.set $a00 (v128.load (local.get $p0)))
+                (local.set $a11 (v128.load (local.get $p11)))
+                (v128.store (local.get $p0) (f32x4.add (f32x4.mul (local.get $a00) (local.get $vk1)) (f32x4.mul (local.get $a11) (local.get $vk2))))
+                (v128.store (local.get $p11) (f32x4.add (f32x4.mul (local.get $a11) (local.get $vk1)) (f32x4.mul (local.get $a00) (local.get $vk2))))
+                (v128.store (local.get $p1) (f32x4.mul (v128.load (local.get $p1)) (local.get $vkOff)))
+                (v128.store (local.get $p01) (f32x4.mul (v128.load (local.get $p01)) (local.get $vkOff)))
+                (local.set $p0 (i32.add (local.get $p0) (i32.const 16)))
+                (br $p_loop)
+              )
+            )
+          )
+        )
+        (block $t_done
+          (loop $t_loop
+            (br_if $t_done (i32.ge_u (local.get $p0) (local.get $pEnd)))
+            (local.set $p1 (i32.add (local.get $p0) (local.get $m0B)))
+            (local.set $p01 (i32.add (local.get $p0) (local.get $m1B)))
+            (local.set $p11 (i32.add (local.get $p0) (local.get $m01B)))
+            (local.set $a00 (v128.load64_zero (local.get $p0)))
+            (local.set $a11 (v128.load64_zero (local.get $p11)))
+            (v128.store64_lane 0 (local.get $p0) (f32x4.add (f32x4.mul (local.get $a00) (local.get $vk1)) (f32x4.mul (local.get $a11) (local.get $vk2))))
+            (v128.store64_lane 0 (local.get $p11) (f32x4.add (f32x4.mul (local.get $a11) (local.get $vk1)) (f32x4.mul (local.get $a00) (local.get $vk2))))
+            (v128.store64_lane 0 (local.get $p1) (f32x4.mul (v128.load64_zero (local.get $p1)) (local.get $vkOff)))
+            (v128.store64_lane 0 (local.get $p01) (f32x4.mul (v128.load64_zero (local.get $p01)) (local.get $vkOff)))
+            (local.set $p0 (i32.add (local.get $p0) (i32.const 8)))
+            (br $t_loop)
+          )
+        )
+        (local.set $k (i32.add (local.get $k) (local.get $chunk)))
+        (br $outer_loop)
+      )
+    )
+  )
+
+  ${gen2QKernel(
+    "dm_reset1q_f64",
+    "",
+    {
+      locals: "(local $vzero v128) (local $p01 i32) (local $p11 i32)",
+      body: "(local.set $vzero (f64x2.splat (f64.const 0)))"
+    },
+    `
+      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 4))))
+      (local.set $p1 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m0)) (i32.const 4))))
+      (local.set $p01 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m1)) (i32.const 4))))
+      (local.set $p11 (i32.add (local.get $dataPtr) (i32.shl (i32.or (i32.or (local.get $base) (local.get $m0)) (local.get $m1)) (i32.const 4))))
+      (v128.store (local.get $p0) (f64x2.add (v128.load (local.get $p0)) (v128.load (local.get $p11))))
+      (v128.store (local.get $p1) (local.get $vzero))
+      (v128.store (local.get $p01) (local.get $vzero))
+      (v128.store (local.get $p11) (local.get $vzero))`
+  )}
+
+  ${gen2QKernel(
+    "dm_reset1q_f32",
+    "",
+    {
+      locals: "(local $p01 i32) (local $p11 i32)",
+      body: ""
+    },
+    `
+      (local.set $p0 (i32.add (local.get $dataPtr) (i32.shl (local.get $base) (i32.const 3))))
+      (local.set $p1 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m0)) (i32.const 3))))
+      (local.set $p01 (i32.add (local.get $dataPtr) (i32.shl (i32.or (local.get $base) (local.get $m1)) (i32.const 3))))
+      (local.set $p11 (i32.add (local.get $dataPtr) (i32.shl (i32.or (i32.or (local.get $base) (local.get $m0)) (local.get $m1)) (i32.const 3))))
+      (v128.store64_lane 0 (local.get $p0) (f32x4.add (v128.load64_zero (local.get $p0)) (v128.load64_zero (local.get $p11))))
+      (i64.store (local.get $p1) (i64.const 0))
+      (i64.store (local.get $p01) (i64.const 0))
+      (i64.store (local.get $p11) (i64.const 0))`
+  )}
+  ` : "";
+
+  function gen4QDMKernel(name, shiftBits, extraParams, initCode, bodyCode) {
+    const sh = shiftBits;
+    const stepBytes = 1 << sh;
+    return `
+  (func (export "${name}") (param $dataPtr i32) (param $qR0 i32) (param $qR1 i32) (param $qC0 i32) (param $qC1 i32) ${extraParams} (param $startK i32) (param $endK i32)
+    (local $s0 i32) (local $s1 i32) (local $s2 i32) (local $s3 i32) (local $tmp i32)
+    (local $l0 i32) (local $l1 i32) (local $l2 i32) (local $l3 i32)
+    (local $bR0 i32) (local $bR1 i32) (local $bC0 i32) (local $bC1 i32)
+    (local $s0Stride i32) (local $rem i32) (local $chunk i32) (local $bpEnd i32)
+    (local $k i32) (local $x i32) (local $lo i32) (local $bp i32)
+    ${initCode.locals || ""}
+    (local.set $s0 (local.get $qR0))
+    (local.set $s1 (local.get $qR1))
+    (local.set $s2 (local.get $qC0))
+    (local.set $s3 (local.get $qC1))
+    (if (i32.gt_u (local.get $s0) (local.get $s1)) (then (local.set $tmp (local.get $s0)) (local.set $s0 (local.get $s1)) (local.set $s1 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s2) (local.get $s3)) (then (local.set $tmp (local.get $s2)) (local.set $s2 (local.get $s3)) (local.set $s3 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s0) (local.get $s2)) (then (local.set $tmp (local.get $s0)) (local.set $s0 (local.get $s2)) (local.set $s2 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s1) (local.get $s3)) (then (local.set $tmp (local.get $s1)) (local.set $s1 (local.get $s3)) (local.set $s3 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s1) (local.get $s2)) (then (local.set $tmp (local.get $s1)) (local.set $s1 (local.get $s2)) (local.set $s2 (local.get $tmp))))
+    (local.set $s0Stride (i32.shl (i32.const 1) (local.get $s0)))
+    (local.set $l0 (i32.sub (local.get $s0Stride) (i32.const 1)))
+    (local.set $l1 (i32.sub (i32.shl (i32.const 1) (local.get $s1)) (i32.const 1)))
+    (local.set $l2 (i32.sub (i32.shl (i32.const 1) (local.get $s2)) (i32.const 1)))
+    (local.set $l3 (i32.sub (i32.shl (i32.const 1) (local.get $s3)) (i32.const 1)))
+    (local.set $bR0 (i32.shl (i32.const 1) (i32.add (local.get $qR0) (i32.const ${sh}))))
+    (local.set $bR1 (i32.shl (i32.const 1) (i32.add (local.get $qR1) (i32.const ${sh}))))
+    (local.set $bC0 (i32.shl (i32.const 1) (i32.add (local.get $qC0) (i32.const ${sh}))))
+    (local.set $bC1 (i32.shl (i32.const 1) (i32.add (local.get $qC1) (i32.const ${sh}))))
+    ${initCode.body || ""}
+    (local.set $k (local.get $startK))
+    (block $done
+      (loop $loop
+        (br_if $done (i32.ge_u (local.get $k) (local.get $endK)))
+        (local.set $rem (i32.sub (local.get $s0Stride) (i32.and (local.get $k) (local.get $l0))))
+        (local.set $chunk (i32.sub (local.get $endK) (local.get $k)))
+        (if (i32.lt_u (local.get $rem) (local.get $chunk)) (then (local.set $chunk (local.get $rem))))
+        (local.set $lo (i32.and (local.get $k) (local.get $l0)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $k) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $lo (i32.and (local.get $x) (local.get $l1)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $x) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $lo (i32.and (local.get $x) (local.get $l2)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $x) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $lo (i32.and (local.get $x) (local.get $l3)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $x) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $bp (i32.add (local.get $dataPtr) (i32.shl (local.get $x) (i32.const ${sh}))))
+        (local.set $bpEnd (i32.add (local.get $bp) (i32.shl (local.get $chunk) (i32.const ${sh}))))
+        (block $in_done
+          (loop $in_loop
+            (br_if $in_done (i32.ge_u (local.get $bp) (local.get $bpEnd)))
+            ${bodyCode}
+            (local.set $bp (i32.add (local.get $bp) (i32.const ${stepBytes})))
+            (br $in_loop)
+          )
+        )
+        (local.set $k (i32.add (local.get $k) (local.get $chunk)))
+        (br $loop)
+      )
+    )
+  )`;
+  }
+
+  function gen4QDMKernelF32Paired(name, extraParams, initCode, pairedBody, tailBody) {
+    return `
+  (func (export "${name}") (param $dataPtr i32) (param $qR0 i32) (param $qR1 i32) (param $qC0 i32) (param $qC1 i32) ${extraParams} (param $startK i32) (param $endK i32)
+    (local $s0 i32) (local $s1 i32) (local $s2 i32) (local $s3 i32) (local $tmp i32)
+    (local $l0 i32) (local $l1 i32) (local $l2 i32) (local $l3 i32)
+    (local $bR0 i32) (local $bR1 i32) (local $bC0 i32) (local $bC1 i32)
+    (local $s0Stride i32) (local $rem i32) (local $chunk i32) (local $bpEnd i32)
+    (local $k i32) (local $x i32) (local $lo i32) (local $bp i32)
+    ${initCode.locals || ""}
+    (local.set $s0 (local.get $qR0))
+    (local.set $s1 (local.get $qR1))
+    (local.set $s2 (local.get $qC0))
+    (local.set $s3 (local.get $qC1))
+    (if (i32.gt_u (local.get $s0) (local.get $s1)) (then (local.set $tmp (local.get $s0)) (local.set $s0 (local.get $s1)) (local.set $s1 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s2) (local.get $s3)) (then (local.set $tmp (local.get $s2)) (local.set $s2 (local.get $s3)) (local.set $s3 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s0) (local.get $s2)) (then (local.set $tmp (local.get $s0)) (local.set $s0 (local.get $s2)) (local.set $s2 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s1) (local.get $s3)) (then (local.set $tmp (local.get $s1)) (local.set $s1 (local.get $s3)) (local.set $s3 (local.get $tmp))))
+    (if (i32.gt_u (local.get $s1) (local.get $s2)) (then (local.set $tmp (local.get $s1)) (local.set $s1 (local.get $s2)) (local.set $s2 (local.get $tmp))))
+    (local.set $s0Stride (i32.shl (i32.const 1) (local.get $s0)))
+    (local.set $l0 (i32.sub (local.get $s0Stride) (i32.const 1)))
+    (local.set $l1 (i32.sub (i32.shl (i32.const 1) (local.get $s1)) (i32.const 1)))
+    (local.set $l2 (i32.sub (i32.shl (i32.const 1) (local.get $s2)) (i32.const 1)))
+    (local.set $l3 (i32.sub (i32.shl (i32.const 1) (local.get $s3)) (i32.const 1)))
+    (local.set $bR0 (i32.shl (i32.const 1) (i32.add (local.get $qR0) (i32.const 3))))
+    (local.set $bR1 (i32.shl (i32.const 1) (i32.add (local.get $qR1) (i32.const 3))))
+    (local.set $bC0 (i32.shl (i32.const 1) (i32.add (local.get $qC0) (i32.const 3))))
+    (local.set $bC1 (i32.shl (i32.const 1) (i32.add (local.get $qC1) (i32.const 3))))
+    ${initCode.body || ""}
+    (local.set $k (local.get $startK))
+    (block $done
+      (loop $loop
+        (br_if $done (i32.ge_u (local.get $k) (local.get $endK)))
+        (local.set $rem (i32.sub (local.get $s0Stride) (i32.and (local.get $k) (local.get $l0))))
+        (local.set $chunk (i32.sub (local.get $endK) (local.get $k)))
+        (if (i32.lt_u (local.get $rem) (local.get $chunk)) (then (local.set $chunk (local.get $rem))))
+        (local.set $lo (i32.and (local.get $k) (local.get $l0)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $k) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $lo (i32.and (local.get $x) (local.get $l1)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $x) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $lo (i32.and (local.get $x) (local.get $l2)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $x) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $lo (i32.and (local.get $x) (local.get $l3)))
+        (local.set $x (i32.or (i32.shl (i32.xor (local.get $x) (local.get $lo)) (i32.const 1)) (local.get $lo)))
+        (local.set $bp (i32.add (local.get $dataPtr) (i32.shl (local.get $x) (i32.const 3))))
+        (local.set $bpEnd (i32.add (local.get $bp) (i32.shl (local.get $chunk) (i32.const 3))))
+        (if (i32.gt_u (local.get $s0) (i32.const 0))
+          (then
+            (block $p_done
+              (loop $p_loop
+                (br_if $p_done (i32.gt_u (i32.add (local.get $bp) (i32.const 16)) (local.get $bpEnd)))
+                ${pairedBody}
+                (local.set $bp (i32.add (local.get $bp) (i32.const 16)))
+                (br $p_loop)
+              )
+            )
+          )
+        )
+        (block $t_done
+          (loop $t_loop
+            (br_if $t_done (i32.ge_u (local.get $bp) (local.get $bpEnd)))
+            ${tailBody}
+            (local.set $bp (i32.add (local.get $bp) (i32.const 8)))
+            (br $t_loop)
+          )
+        )
+        (local.set $k (i32.add (local.get $k) (local.get $chunk)))
+        (br $loop)
+      )
+    )
+  )`;
+  }
+
+  const dm2qKernels = simd ? `
+  ${gen4QDMKernel(
+    "dm_depolarize2q_f64", 4,
+    "(param $kDiag f64) (param $kOffDiag f64)",
+    {
+      locals: "(local $vkD v128) (local $vkO v128) (local $d0 i32) (local $d1 i32) (local $d2 i32) (local $d3 i32) (local $v0 v128) (local $v1 v128) (local $v2 v128) (local $v3 v128) (local $add v128) (local $p i32)",
+      body: "(local.set $vkD (f64x2.splat (local.get $kDiag))) (local.set $vkO (f64x2.splat (local.get $kOffDiag)))"
+    },
+    `
+      (local.set $d0 (local.get $bp))
+      (local.set $d1 (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bC0))))
+      (local.set $d2 (i32.add (local.get $bp) (i32.add (local.get $bR1) (local.get $bC1))))
+      (local.set $d3 (i32.add (local.get $d1) (i32.add (local.get $bR1) (local.get $bC1))))
+      (local.set $v0 (v128.load (local.get $d0)))
+      (local.set $v1 (v128.load (local.get $d1)))
+      (local.set $v2 (v128.load (local.get $d2)))
+      (local.set $v3 (v128.load (local.get $d3)))
+      (local.set $add (f64x2.mul (local.get $vkO) (f64x2.add (f64x2.add (local.get $v0) (local.get $v1)) (f64x2.add (local.get $v2) (local.get $v3)))))
+      (v128.store (local.get $d0) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v0)) (local.get $add)))
+      (v128.store (local.get $d1) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v1)) (local.get $add)))
+      (v128.store (local.get $d2) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v2)) (local.get $add)))
+      (v128.store (local.get $d3) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v3)) (local.get $add)))
+      ${[
+        ["0", "bC0"], ["0", "bC1"], ["0", "bC0+bC1"],
+        ["bR0", "0"], ["bR0", "bC1"], ["bR0", "bC0+bC1"],
+        ["bR1", "0"], ["bR1", "bC0"], ["bR1", "bC0+bC1"],
+        ["bR0+bR1", "0"], ["bR0+bR1", "bC0"], ["bR0+bR1", "bC1"]
+      ].map(([r, c]) => {
+        const expr = [r, c].filter(s => s !== "0").join("+").split("+").reduce((acc, term) => `(i32.add ${acc} (local.get $${term}))`, "(local.get $bp)");
+        return `(local.set $p ${expr}) (v128.store (local.get $p) (f64x2.mul (v128.load (local.get $p)) (local.get $vkD)))`;
+      }).join("\n      ")}`
+  )}
+
+  ${gen4QDMKernelF32Paired(
+    "dm_depolarize2q_f32",
+    "(param $kDiag f64) (param $kOffDiag f64)",
+    {
+      locals: "(local $vkD v128) (local $vkO v128) (local $d0 i32) (local $d1 i32) (local $d2 i32) (local $d3 i32) (local $v0 v128) (local $v1 v128) (local $v2 v128) (local $v3 v128) (local $add v128) (local $p i32)",
+      body: "(local.set $vkD (f32x4.splat (f32.demote_f64 (local.get $kDiag)))) (local.set $vkO (f32x4.splat (f32.demote_f64 (local.get $kOffDiag))))"
+    },
+    `
+      (local.set $d0 (local.get $bp))
+      (local.set $d1 (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bC0))))
+      (local.set $d2 (i32.add (local.get $bp) (i32.add (local.get $bR1) (local.get $bC1))))
+      (local.set $d3 (i32.add (local.get $d1) (i32.add (local.get $bR1) (local.get $bC1))))
+      (local.set $v0 (v128.load (local.get $d0)))
+      (local.set $v1 (v128.load (local.get $d1)))
+      (local.set $v2 (v128.load (local.get $d2)))
+      (local.set $v3 (v128.load (local.get $d3)))
+      (local.set $add (f32x4.mul (local.get $vkO) (f32x4.add (f32x4.add (local.get $v0) (local.get $v1)) (f32x4.add (local.get $v2) (local.get $v3)))))
+      (v128.store (local.get $d0) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v0)) (local.get $add)))
+      (v128.store (local.get $d1) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v1)) (local.get $add)))
+      (v128.store (local.get $d2) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v2)) (local.get $add)))
+      (v128.store (local.get $d3) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v3)) (local.get $add)))
+      ${[
+        ["0", "bC0"], ["0", "bC1"], ["0", "bC0+bC1"],
+        ["bR0", "0"], ["bR0", "bC1"], ["bR0", "bC0+bC1"],
+        ["bR1", "0"], ["bR1", "bC0"], ["bR1", "bC0+bC1"],
+        ["bR0+bR1", "0"], ["bR0+bR1", "bC0"], ["bR0+bR1", "bC1"]
+      ].map(([r, c]) => {
+        const expr = [r, c].filter(s => s !== "0").join("+").split("+").reduce((acc, term) => `(i32.add ${acc} (local.get $${term}))`, "(local.get $bp)");
+        return `(local.set $p ${expr}) (v128.store (local.get $p) (f32x4.mul (v128.load (local.get $p)) (local.get $vkD)))`;
+      }).join("\n      ")}`,
+    `
+      (local.set $d0 (local.get $bp))
+      (local.set $d1 (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bC0))))
+      (local.set $d2 (i32.add (local.get $bp) (i32.add (local.get $bR1) (local.get $bC1))))
+      (local.set $d3 (i32.add (local.get $d1) (i32.add (local.get $bR1) (local.get $bC1))))
+      (local.set $v0 (v128.load64_zero (local.get $d0)))
+      (local.set $v1 (v128.load64_zero (local.get $d1)))
+      (local.set $v2 (v128.load64_zero (local.get $d2)))
+      (local.set $v3 (v128.load64_zero (local.get $d3)))
+      (local.set $add (f32x4.mul (local.get $vkO) (f32x4.add (f32x4.add (local.get $v0) (local.get $v1)) (f32x4.add (local.get $v2) (local.get $v3)))))
+      (v128.store64_lane 0 (local.get $d0) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v0)) (local.get $add)))
+      (v128.store64_lane 0 (local.get $d1) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v1)) (local.get $add)))
+      (v128.store64_lane 0 (local.get $d2) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v2)) (local.get $add)))
+      (v128.store64_lane 0 (local.get $d3) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v3)) (local.get $add)))
+      ${[
+        ["0", "bC0"], ["0", "bC1"], ["0", "bC0+bC1"],
+        ["bR0", "0"], ["bR0", "bC1"], ["bR0", "bC0+bC1"],
+        ["bR1", "0"], ["bR1", "bC0"], ["bR1", "bC0+bC1"],
+        ["bR0+bR1", "0"], ["bR0+bR1", "bC0"], ["bR0+bR1", "bC1"]
+      ].map(([r, c]) => {
+        const expr = [r, c].filter(s => s !== "0").join("+").split("+").reduce((acc, term) => `(i32.add ${acc} (local.get $${term}))`, "(local.get $bp)");
+        return `(local.set $p ${expr}) (v128.store64_lane 0 (local.get $p) (f32x4.mul (v128.load64_zero (local.get $p)) (local.get $vkD)))`;
+      }).join("\n      ")}`
+  )}
+
+  ${gen4QDMKernel(
+    "dm_cx_depol2q_f64", 4,
+    "(param $kDiag f64) (param $kOffDiag f64) (param $hasNoise i32)",
+    {
+      locals: "(local $vkD v128) (local $vkO v128) (local $pa i32) (local $pb i32) (local $va v128) (local $d0 i32) (local $d1 i32) (local $d2 i32) (local $d3 i32) (local $v0 v128) (local $v1 v128) (local $v2 v128) (local $v3 v128) (local $add v128) (local $p i32)",
+      body: "(local.set $vkD (f64x2.splat (local.get $kDiag))) (local.set $vkO (f64x2.splat (local.get $kOffDiag)))"
+    },
+    `
+      ${["0", "bC0", "bC1", "bC0+bC1"].map((c) => {
+        const baseC = c === "0" ? "(local.get $bp)" : c.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseC} (local.get $bR0)))
+        (local.set $pb (i32.add (local.get $pa) (local.get $bR1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1", "bR0+bR1"].map((r) => {
+        const baseR = r === "0" ? "(local.get $bp)" : r.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseR} (local.get $bC0)))
+        (local.set $pb (i32.add (local.get $pa) (local.get $bC1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}
+      (if (local.get $hasNoise)
+        (then
+          (local.set $d0 (local.get $bp))
+          (local.set $d1 (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bC0))))
+          (local.set $d2 (i32.add (local.get $bp) (i32.add (local.get $bR1) (local.get $bC1))))
+          (local.set $d3 (i32.add (local.get $d1) (i32.add (local.get $bR1) (local.get $bC1))))
+          (local.set $v0 (v128.load (local.get $d0)))
+          (local.set $v1 (v128.load (local.get $d1)))
+          (local.set $v2 (v128.load (local.get $d2)))
+          (local.set $v3 (v128.load (local.get $d3)))
+          (local.set $add (f64x2.mul (local.get $vkO) (f64x2.add (f64x2.add (local.get $v0) (local.get $v1)) (f64x2.add (local.get $v2) (local.get $v3)))))
+          (v128.store (local.get $d0) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v0)) (local.get $add)))
+          (v128.store (local.get $d1) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v1)) (local.get $add)))
+          (v128.store (local.get $d2) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v2)) (local.get $add)))
+          (v128.store (local.get $d3) (f64x2.add (f64x2.mul (local.get $vkD) (local.get $v3)) (local.get $add)))
+          ${[
+            ["0", "bC0"], ["0", "bC1"], ["0", "bC0+bC1"],
+            ["bR0", "0"], ["bR0", "bC1"], ["bR0", "bC0+bC1"],
+            ["bR1", "0"], ["bR1", "bC0"], ["bR1", "bC0+bC1"],
+            ["bR0+bR1", "0"], ["bR0+bR1", "bC0"], ["bR0+bR1", "bC1"]
+          ].map(([r, c]) => {
+            const expr = [r, c].filter(s => s !== "0").join("+").split("+").reduce((acc, term) => `(i32.add ${acc} (local.get $${term}))`, "(local.get $bp)");
+            return `(local.set $p ${expr}) (v128.store (local.get $p) (f64x2.mul (v128.load (local.get $p)) (local.get $vkD)))`;
+          }).join("\n          ")}
+        )
+      )`
+  )}
+
+  ${gen4QDMKernelF32Paired(
+    "dm_cx_depol2q_f32",
+    "(param $kDiag f64) (param $kOffDiag f64) (param $hasNoise i32)",
+    {
+      locals: "(local $vkD v128) (local $vkO v128) (local $pa i32) (local $pb i32) (local $ta i64) (local $va v128) (local $d0 i32) (local $d1 i32) (local $d2 i32) (local $d3 i32) (local $v0 v128) (local $v1 v128) (local $v2 v128) (local $v3 v128) (local $add v128) (local $p i32)",
+      body: "(local.set $vkD (f32x4.splat (f32.demote_f64 (local.get $kDiag)))) (local.set $vkO (f32x4.splat (f32.demote_f64 (local.get $kOffDiag))))"
+    },
+    `
+      ${["0", "bC0", "bC1", "bC0+bC1"].map((c) => {
+        const baseC = c === "0" ? "(local.get $bp)" : c.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseC} (local.get $bR0)))
+        (local.set $pb (i32.add (local.get $pa) (local.get $bR1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1", "bR0+bR1"].map((r) => {
+        const baseR = r === "0" ? "(local.get $bp)" : r.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseR} (local.get $bC0)))
+        (local.set $pb (i32.add (local.get $pa) (local.get $bC1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}
+      (if (local.get $hasNoise)
+        (then
+          (local.set $d0 (local.get $bp))
+          (local.set $d1 (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bC0))))
+          (local.set $d2 (i32.add (local.get $bp) (i32.add (local.get $bR1) (local.get $bC1))))
+          (local.set $d3 (i32.add (local.get $d1) (i32.add (local.get $bR1) (local.get $bC1))))
+          (local.set $v0 (v128.load (local.get $d0)))
+          (local.set $v1 (v128.load (local.get $d1)))
+          (local.set $v2 (v128.load (local.get $d2)))
+          (local.set $v3 (v128.load (local.get $d3)))
+          (local.set $add (f32x4.mul (local.get $vkO) (f32x4.add (f32x4.add (local.get $v0) (local.get $v1)) (f32x4.add (local.get $v2) (local.get $v3)))))
+          (v128.store (local.get $d0) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v0)) (local.get $add)))
+          (v128.store (local.get $d1) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v1)) (local.get $add)))
+          (v128.store (local.get $d2) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v2)) (local.get $add)))
+          (v128.store (local.get $d3) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v3)) (local.get $add)))
+          ${[
+            ["0", "bC0"], ["0", "bC1"], ["0", "bC0+bC1"],
+            ["bR0", "0"], ["bR0", "bC1"], ["bR0", "bC0+bC1"],
+            ["bR1", "0"], ["bR1", "bC0"], ["bR1", "bC0+bC1"],
+            ["bR0+bR1", "0"], ["bR0+bR1", "bC0"], ["bR0+bR1", "bC1"]
+          ].map(([r, c]) => {
+            const expr = [r, c].filter(s => s !== "0").join("+").split("+").reduce((acc, term) => `(i32.add ${acc} (local.get $${term}))`, "(local.get $bp)");
+            return `(local.set $p ${expr}) (v128.store (local.get $p) (f32x4.mul (v128.load (local.get $p)) (local.get $vkD)))`;
+          }).join("\n          ")}
+        )
+      )`,
+    `
+      ${["0", "bC0", "bC1", "bC0+bC1"].map((c) => {
+        const baseC = c === "0" ? "(local.get $bp)" : c.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseC} (local.get $bR0)))
+        (local.set $pb (i32.add (local.get $pa) (local.get $bR1)))
+        (local.set $ta (i64.load (local.get $pa)))
+        (i64.store (local.get $pa) (i64.load (local.get $pb)))
+        (i64.store (local.get $pb) (local.get $ta))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1", "bR0+bR1"].map((r) => {
+        const baseR = r === "0" ? "(local.get $bp)" : r.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseR} (local.get $bC0)))
+        (local.set $pb (i32.add (local.get $pa) (local.get $bC1)))
+        (local.set $ta (i64.load (local.get $pa)))
+        (i64.store (local.get $pa) (i64.load (local.get $pb)))
+        (i64.store (local.get $pb) (local.get $ta))`;
+      }).join("\n      ")}
+      (if (local.get $hasNoise)
+        (then
+          (local.set $d0 (local.get $bp))
+          (local.set $d1 (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bC0))))
+          (local.set $d2 (i32.add (local.get $bp) (i32.add (local.get $bR1) (local.get $bC1))))
+          (local.set $d3 (i32.add (local.get $d1) (i32.add (local.get $bR1) (local.get $bC1))))
+          (local.set $v0 (v128.load64_zero (local.get $d0)))
+          (local.set $v1 (v128.load64_zero (local.get $d1)))
+          (local.set $v2 (v128.load64_zero (local.get $d2)))
+          (local.set $v3 (v128.load64_zero (local.get $d3)))
+          (local.set $add (f32x4.mul (local.get $vkO) (f32x4.add (f32x4.add (local.get $v0) (local.get $v1)) (f32x4.add (local.get $v2) (local.get $v3)))))
+          (v128.store64_lane 0 (local.get $d0) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v0)) (local.get $add)))
+          (v128.store64_lane 0 (local.get $d1) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v1)) (local.get $add)))
+          (v128.store64_lane 0 (local.get $d2) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v2)) (local.get $add)))
+          (v128.store64_lane 0 (local.get $d3) (f32x4.add (f32x4.mul (local.get $vkD) (local.get $v3)) (local.get $add)))
+          ${[
+            ["0", "bC0"], ["0", "bC1"], ["0", "bC0+bC1"],
+            ["bR0", "0"], ["bR0", "bC1"], ["bR0", "bC0+bC1"],
+            ["bR1", "0"], ["bR1", "bC0"], ["bR1", "bC0+bC1"],
+            ["bR0+bR1", "0"], ["bR0+bR1", "bC0"], ["bR0+bR1", "bC1"]
+          ].map(([r, c]) => {
+            const expr = [r, c].filter(s => s !== "0").join("+").split("+").reduce((acc, term) => `(i32.add ${acc} (local.get $${term}))`, "(local.get $bp)");
+            return `(local.set $p ${expr}) (v128.store64_lane 0 (local.get $p) (f32x4.mul (v128.load64_zero (local.get $p)) (local.get $vkD)))`;
+          }).join("\n          ")}
+        )
+      )`
+  )}
+
+  ${gen4QDMKernel(
+    "dm_cp2q_f64", 4,
+    "(param $cosL f64) (param $sinL f64)",
+    {
+      locals: "(local $vc v128) (local $vsPos v128) (local $vsNeg v128) (local $p i32) (local $a v128)",
+      body: `
+        (local.set $vc (f64x2.splat (local.get $cosL)))
+        (local.set $vsPos (f64x2.replace_lane 0 (f64x2.splat (local.get $sinL)) (f64.neg (local.get $sinL))))
+        (local.set $vsNeg (f64x2.replace_lane 0 (f64x2.splat (f64.neg (local.get $sinL))) (local.get $sinL)))`
+    },
+    `
+      ${["0", "bC0", "bC1"].map((c) => {
+        const pExpr = c === "0"
+          ? `(i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bR1)))`
+          : `(i32.add (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bR1))) (local.get $${c}))`;
+        return `(local.set $p ${pExpr})
+        (local.set $a (v128.load (local.get $p)))
+        (v128.store (local.get $p) ${simdCMulPre("(local.get $a)", "(i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a))", "(local.get $vc)", "(local.get $vsPos)")})`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1"].map((r) => {
+        const pExpr = r === "0"
+          ? `(i32.add (local.get $bp) (i32.add (local.get $bC0) (local.get $bC1)))`
+          : `(i32.add (i32.add (local.get $bp) (i32.add (local.get $bC0) (local.get $bC1))) (local.get $${r}))`;
+        return `(local.set $p ${pExpr})
+        (local.set $a (v128.load (local.get $p)))
+        (v128.store (local.get $p) ${simdCMulPre("(local.get $a)", "(i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a))", "(local.get $vc)", "(local.get $vsNeg)")})`;
+      }).join("\n      ")}`
+  )}
+
+  ${gen4QDMKernelF32Paired(
+    "dm_cp2q_f32",
+    "(param $cosL f64) (param $sinL f64)",
+    {
+      locals: "(local $vc v128) (local $vsPos v128) (local $vsNeg v128) (local $sf f32) (local $p i32) (local $a v128)",
+      body: `
+        (local.set $vc (f32x4.splat (f32.demote_f64 (local.get $cosL))))
+        (local.set $sf (f32.demote_f64 (local.get $sinL)))
+        (local.set $vsPos (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (local.get $sf)) (f32.neg (local.get $sf))) (f32.neg (local.get $sf))))
+        (local.set $vsNeg (f32x4.replace_lane 2 (f32x4.replace_lane 0 (f32x4.splat (f32.neg (local.get $sf))) (local.get $sf)) (local.get $sf)))`
+    },
+    `
+      ${["0", "bC0", "bC1"].map((c) => {
+        const pExpr = c === "0"
+          ? `(i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bR1)))`
+          : `(i32.add (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bR1))) (local.get $${c}))`;
+        return `(local.set $p ${pExpr})
+        (local.set $a (v128.load (local.get $p)))
+        (v128.store (local.get $p) (f32x4.add (f32x4.mul (local.get $a) (local.get $vc)) (f32x4.mul (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)) (local.get $vsPos))))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1"].map((r) => {
+        const pExpr = r === "0"
+          ? `(i32.add (local.get $bp) (i32.add (local.get $bC0) (local.get $bC1)))`
+          : `(i32.add (i32.add (local.get $bp) (i32.add (local.get $bC0) (local.get $bC1))) (local.get $${r}))`;
+        return `(local.set $p ${pExpr})
+        (local.set $a (v128.load (local.get $p)))
+        (v128.store (local.get $p) (f32x4.add (f32x4.mul (local.get $a) (local.get $vc)) (f32x4.mul (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)) (local.get $vsNeg))))`;
+      }).join("\n      ")}`,
+    `
+      ${["0", "bC0", "bC1"].map((c) => {
+        const pExpr = c === "0"
+          ? `(i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bR1)))`
+          : `(i32.add (i32.add (local.get $bp) (i32.add (local.get $bR0) (local.get $bR1))) (local.get $${c}))`;
+        return `(local.set $p ${pExpr})
+        (local.set $a (v128.load64_zero (local.get $p)))
+        (v128.store64_lane 0 (local.get $p) (f32x4.add (f32x4.mul (local.get $a) (local.get $vc)) (f32x4.mul (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)) (local.get $vsPos))))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1"].map((r) => {
+        const pExpr = r === "0"
+          ? `(i32.add (local.get $bp) (i32.add (local.get $bC0) (local.get $bC1)))`
+          : `(i32.add (i32.add (local.get $bp) (i32.add (local.get $bC0) (local.get $bC1))) (local.get $${r}))`;
+        return `(local.set $p ${pExpr})
+        (local.set $a (v128.load64_zero (local.get $p)))
+        (v128.store64_lane 0 (local.get $p) (f32x4.add (f32x4.mul (local.get $a) (local.get $vc)) (f32x4.mul (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)) (local.get $vsNeg))))`;
+      }).join("\n      ")}`
+  )}
+
+  (func (export "dm_zero_init_f64") (param $dataPtr i32) (param $startIdx i32) (param $endIdx i32)
+    (local $p i32) (local $pEnd i32) (local $vz v128)
+    (local.set $vz (v128.const f64x2 0.0 0.0))
+    (local.set $p (i32.add (local.get $dataPtr) (i32.shl (local.get $startIdx) (i32.const 4))))
+    (local.set $pEnd (i32.add (local.get $dataPtr) (i32.shl (local.get $endIdx) (i32.const 4))))
+    (block $done
+      (loop $loop
+        (br_if $done (i32.ge_u (local.get $p) (local.get $pEnd)))
+        (v128.store (local.get $p) (local.get $vz))
+        (local.set $p (i32.add (local.get $p) (i32.const 16)))
+        (br $loop)
+      )
+    )
+    (if (i32.eqz (local.get $startIdx))
+      (then (f64.store (local.get $dataPtr) (f64.const 1.0)))
+    )
+  )
+
+  (func (export "dm_zero_init_f32") (param $dataPtr i32) (param $startIdx i32) (param $endIdx i32)
+    (local $p i32) (local $pEnd i32) (local $vz v128)
+    (local.set $vz (v128.const i64x2 0 0))
+    (local.set $p (i32.add (local.get $dataPtr) (i32.shl (local.get $startIdx) (i32.const 3))))
+    (local.set $pEnd (i32.add (local.get $dataPtr) (i32.shl (local.get $endIdx) (i32.const 3))))
+    (block $done
+      (loop $loop
+        (br_if $done (i32.gt_u (i32.add (local.get $p) (i32.const 16)) (local.get $pEnd)))
+        (v128.store (local.get $p) (local.get $vz))
+        (local.set $p (i32.add (local.get $p) (i32.const 16)))
+        (br $loop)
+      )
+    )
+    (block $tdone
+      (loop $tloop
+        (br_if $tdone (i32.ge_u (local.get $p) (local.get $pEnd)))
+        (i64.store (local.get $p) (i64.const 0))
+        (local.set $p (i32.add (local.get $p) (i32.const 8)))
+        (br $tloop)
+      )
+    )
+    (if (i32.eqz (local.get $startIdx))
+      (then (f32.store (local.get $dataPtr) (f32.const 1.0)))
+    )
+  )
+
+  ${gen4QDMKernel(
+    "dm_swap2q_f64", 4, "",
+    { locals: "(local $pa i32) (local $pb i32) (local $va v128)", body: "" },
+    `
+      ${["0", "bC0", "bC1", "bC0+bC1"].map((c) => {
+        const baseC = c === "0" ? "(local.get $bp)" : c.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseC} (local.get $bR0)))
+        (local.set $pb (i32.add ${baseC} (local.get $bR1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1", "bR0+bR1"].map((r) => {
+        const baseR = r === "0" ? "(local.get $bp)" : r.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseR} (local.get $bC0)))
+        (local.set $pb (i32.add ${baseR} (local.get $bC1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}`
+  )}
+
+  ${gen4QDMKernelF32Paired(
+    "dm_swap2q_f32", "",
+    { locals: "(local $pa i32) (local $pb i32) (local $ta i64) (local $va v128)", body: "" },
+    `
+      ${["0", "bC0", "bC1", "bC0+bC1"].map((c) => {
+        const baseC = c === "0" ? "(local.get $bp)" : c.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseC} (local.get $bR0)))
+        (local.set $pb (i32.add ${baseC} (local.get $bR1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1", "bR0+bR1"].map((r) => {
+        const baseR = r === "0" ? "(local.get $bp)" : r.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseR} (local.get $bC0)))
+        (local.set $pb (i32.add ${baseR} (local.get $bC1)))
+        (local.set $va (v128.load (local.get $pa)))
+        (v128.store (local.get $pa) (v128.load (local.get $pb)))
+        (v128.store (local.get $pb) (local.get $va))`;
+      }).join("\n      ")}`,
+    `
+      ${["0", "bC0", "bC1", "bC0+bC1"].map((c) => {
+        const baseC = c === "0" ? "(local.get $bp)" : c.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseC} (local.get $bR0)))
+        (local.set $pb (i32.add ${baseC} (local.get $bR1)))
+        (local.set $ta (i64.load (local.get $pa)))
+        (i64.store (local.get $pa) (i64.load (local.get $pb)))
+        (i64.store (local.get $pb) (local.get $ta))`;
+      }).join("\n      ")}
+      ${["0", "bR0", "bR1", "bR0+bR1"].map((r) => {
+        const baseR = r === "0" ? "(local.get $bp)" : r.split("+").reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+        return `(local.set $pa (i32.add ${baseR} (local.get $bC0)))
+        (local.set $pb (i32.add ${baseR} (local.get $bC1)))
+        (local.set $ta (i64.load (local.get $pa)))
+        (i64.store (local.get $pa) (i64.load (local.get $pb)))
+        (i64.store (local.get $pb) (local.get $ta))`;
+      }).join("\n      ")}`
+  )}
+
+  ${(() => {
+    const slotExpr = (idx) => {
+      const terms = [];
+      if (idx & 1) terms.push("bR0");
+      if (idx & 2) terms.push("bR1");
+      if (idx & 4) terms.push("bC0");
+      if (idx & 8) terms.push("bC1");
+      return terms.reduce((a, t) => `(i32.add ${a} (local.get $${t}))`, "(local.get $bp)");
+    };
+    const cxTarget = (idx) => idx ^ ((idx & 1) << 1) ^ ((idx & 4) << 1);
+    const apply4x4F64 = (idx4, matBaseOffset) => {
+      const rows = [0, 1, 2, 3].map((r) => {
+        const terms = [0, 1, 2, 3].map((c) => {
+          const epOff = matBaseOffset + (r * 4 + c) * 32;
+          const scOff = idx4[c] * 32;
+          return simdCMulPre(
+            `(v128.load offset=${scOff} (local.get $scratchPtr))`,
+            `(v128.load offset=${scOff + 16} (local.get $scratchPtr))`,
+            `(v128.load offset=${epOff} (i32.const 0))`,
+            `(v128.load offset=${epOff + 16} (i32.const 0))`
+          );
+        });
+        return `(local.set $v${r} (f64x2.add (f64x2.add ${terms[0]} ${terms[1]}) (f64x2.add ${terms[2]} ${terms[3]})))`;
+      }).join("\n          ");
+      const stores = [0, 1, 2, 3].map((r) => {
+        const scOff = idx4[r] * 32;
+        return `(v128.store offset=${scOff} (local.get $scratchPtr) (local.get $v${r}))
+          (v128.store offset=${scOff + 16} (local.get $scratchPtr) (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $v${r}) (local.get $v${r})))`;
+      }).join("\n          ");
+      return rows + "\n          " + stores;
+    };
+    const apply4x4F32 = (idx4, matBaseOffset) => {
+      const rows = [0, 1, 2, 3].map((r) => {
+        const terms = [0, 1, 2, 3].map((c) => {
+          const epOff = matBaseOffset + (r * 4 + c) * 32;
+          const scOff = idx4[c] * 32;
+          return simdCMulF32Pre(
+            `(v128.load offset=${scOff} (local.get $scratchPtr))`,
+            `(v128.load offset=${scOff + 16} (local.get $scratchPtr))`,
+            `(v128.load offset=${epOff} (i32.const 0))`,
+            `(v128.load offset=${epOff + 16} (i32.const 0))`
+          );
+        });
+        return `(local.set $v${r} (f32x4.add (f32x4.add ${terms[0]} ${terms[1]}) (f32x4.add ${terms[2]} ${terms[3]})))`;
+      }).join("\n          ");
+      const stores = [0, 1, 2, 3].map((r) => {
+        const scOff = idx4[r] * 32;
+        return `(v128.store offset=${scOff} (local.get $scratchPtr) (local.get $v${r}))
+          (v128.store offset=${scOff + 16} (local.get $scratchPtr) (i8x16.shuffle ${F32_SW_MASK} (local.get $v${r}) (local.get $v${r})))`;
+      }).join("\n          ");
+      return rows + "\n          " + stores;
+    };
+
+    const f64Kernel = gen4QDMKernel(
+      "dm_fused_cx_2q_f64", 4,
+      "(param $kDiag f64) (param $kOffDiag f64) (param $flags i32) (param $scratchPtr i32)",
+      {
+        locals: "(local $vkD v128) (local $vkO v128) (local $v0 v128) (local $v1 v128) (local $v2 v128) (local $v3 v128) (local $add v128) (local $a v128) (local $r i32) (local $p0 i32) (local $ep i32) (local $im f64)",
+        body: `
+          (local.set $vkD (f64x2.splat (local.get $kDiag)))
+          (local.set $vkO (f64x2.splat (local.get $kOffDiag)))
+          (if (i32.eqz (i32.load (i32.const ${HDR_PREEXP_FLAG})))
+            (then
+              (local.set $r (i32.const 0))
+              (block $ex_done
+                (loop $ex_loop
+                  (br_if $ex_done (i32.ge_u (local.get $r) (i32.const 32)))
+                  (local.set $p0 (i32.add (i32.const ${HDR_MAT}) (i32.shl (local.get $r) (i32.const 4))))
+                  (local.set $ep (i32.add (i32.const ${HDR_EXP_MAT}) (i32.shl (local.get $r) (i32.const 5))))
+                  (local.set $im (f64.load offset=8 (local.get $p0)))
+                  (v128.store (local.get $ep) (f64x2.splat (f64.load (local.get $p0))))
+                  (v128.store offset=16 (local.get $ep) (f64x2.replace_lane 0 (f64x2.splat (local.get $im)) (f64.neg (local.get $im))))
+                  (local.set $r (i32.add (local.get $r) (i32.const 1)))
+                  (br $ex_loop)
+                )
+              )
+            )
+          )`
+      },
+      `
+        ${Array.from({ length: 16 }, (_, i) => {
+          const scOff = i * 32;
+          return `(local.set $a (v128.load ${slotExpr(i)}))
+        (v128.store offset=${scOff} (local.get $scratchPtr) (local.get $a))
+        (v128.store offset=${scOff + 16} (local.get $scratchPtr) (i8x16.shuffle 8 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 (local.get $a) (local.get $a)))`;
+        }).join("\n        ")}
+        (if (i32.and (local.get $flags) (i32.const 1))
+          (then
+            ${[0, 2, 8, 10].map((b) => apply4x4F64([b, b | 1, b | 4, b | 5], HDR_EXP_MAT)).join("\n            ")}
+          )
+        )
+        (if (i32.and (local.get $flags) (i32.const 2))
+          (then
+            ${[0, 1, 4, 5].map((b) => apply4x4F64([b, b | 2, b | 8, b | 10], HDR_EXP_MAT + 512)).join("\n            ")}
+          )
+        )
+        (if (i32.and (local.get $flags) (i32.const 4))
+          (then
+            (local.set $v0 (v128.load offset=0 (local.get $scratchPtr)))
+            (local.set $v1 (v128.load offset=${5 * 32} (local.get $scratchPtr)))
+            (local.set $v2 (v128.load offset=${10 * 32} (local.get $scratchPtr)))
+            (local.set $v3 (v128.load offset=${15 * 32} (local.get $scratchPtr)))
+            (local.set $add (f64x2.mul (local.get $vkO) (f64x2.add (f64x2.add (local.get $v0) (local.get $v1)) (f64x2.add (local.get $v2) (local.get $v3)))))
+            ${Array.from({ length: 16 }, (_, i) => {
+              const outI = cxTarget(i);
+              const isDiag = i === 0 || i === 5 || i === 10 || i === 15;
+              const expr = isDiag
+                ? `(f64x2.add (f64x2.mul (local.get $vkD) (v128.load offset=${i * 32} (local.get $scratchPtr))) (local.get $add))`
+                : `(f64x2.mul (local.get $vkD) (v128.load offset=${i * 32} (local.get $scratchPtr)))`;
+              return `(v128.store ${slotExpr(outI)} ${expr})`;
+            }).join("\n            ")}
+          )
+          (else
+            ${Array.from({ length: 16 }, (_, i) => {
+              const outI = cxTarget(i);
+              return `(v128.store ${slotExpr(outI)} (v128.load offset=${i * 32} (local.get $scratchPtr)))`;
+            }).join("\n            ")}
+          )
+        )`
+    );
+
+    const f32Kernel = gen4QDMKernel(
+      "dm_fused_cx_2q_f32", 3,
+      "(param $kDiag f64) (param $kOffDiag f64) (param $flags i32) (param $scratchPtr i32)",
+      {
+        locals: "(local $vkD v128) (local $vkO v128) (local $v0 v128) (local $v1 v128) (local $v2 v128) (local $v3 v128) (local $add v128) (local $a v128)",
+        body: `
+          (local.set $vkD (f32x4.splat (f32.demote_f64 (local.get $kDiag))))
+          (local.set $vkO (f32x4.splat (f32.demote_f64 (local.get $kOffDiag))))
+          (if (i32.eqz (i32.load (i32.const ${HDR_PREEXP_FLAG})))
+            (then (call $expand_mat_f32_fn (i32.const 32)))
+          )`
+      },
+      `
+        ${Array.from({ length: 16 }, (_, i) => {
+          const scOff = i * 32;
+          return `(local.set $a (v128.load64_zero ${slotExpr(i)}))
+        (v128.store offset=${scOff} (local.get $scratchPtr) (local.get $a))
+        (v128.store offset=${scOff + 16} (local.get $scratchPtr) (i8x16.shuffle ${F32_SW_MASK} (local.get $a) (local.get $a)))`;
+        }).join("\n        ")}
+        (if (i32.and (local.get $flags) (i32.const 1))
+          (then
+            ${[0, 2, 8, 10].map((b) => apply4x4F32([b, b | 1, b | 4, b | 5], HDR_EXP_MAT)).join("\n            ")}
+          )
+        )
+        (if (i32.and (local.get $flags) (i32.const 2))
+          (then
+            ${[0, 1, 4, 5].map((b) => apply4x4F32([b, b | 2, b | 8, b | 10], HDR_EXP_MAT + 512)).join("\n            ")}
+          )
+        )
+        (if (i32.and (local.get $flags) (i32.const 4))
+          (then
+            (local.set $v0 (v128.load offset=0 (local.get $scratchPtr)))
+            (local.set $v1 (v128.load offset=${5 * 32} (local.get $scratchPtr)))
+            (local.set $v2 (v128.load offset=${10 * 32} (local.get $scratchPtr)))
+            (local.set $v3 (v128.load offset=${15 * 32} (local.get $scratchPtr)))
+            (local.set $add (f32x4.mul (local.get $vkO) (f32x4.add (f32x4.add (local.get $v0) (local.get $v1)) (f32x4.add (local.get $v2) (local.get $v3)))))
+            ${Array.from({ length: 16 }, (_, i) => {
+              const outI = cxTarget(i);
+              const isDiag = i === 0 || i === 5 || i === 10 || i === 15;
+              const expr = isDiag
+                ? `(f32x4.add (f32x4.mul (local.get $vkD) (v128.load offset=${i * 32} (local.get $scratchPtr))) (local.get $add))`
+                : `(f32x4.mul (local.get $vkD) (v128.load offset=${i * 32} (local.get $scratchPtr)))`;
+              return `(v128.store64_lane 0 ${slotExpr(outI)} ${expr})`;
+            }).join("\n            ")}
+          )
+          (else
+            ${Array.from({ length: 16 }, (_, i) => {
+              const outI = cxTarget(i);
+              return `(v128.store64_lane 0 ${slotExpr(outI)} (v128.load offset=${i * 32} (local.get $scratchPtr)))`;
+            }).join("\n            ")}
+          )
+        )`
+    );
+    return f64Kernel + "\n" + f32Kernel;
+  })()}
   ` : "";
 
   return `(module
@@ -1992,6 +3292,7 @@ function buildWat({ simd, shared }) {
   ${f64Kernels}
   ${f32Kernels}
   ${extraSimdKernels}
+  ${dm2qKernels}
 )`;
 }
 
@@ -2017,7 +3318,7 @@ async function main() {
   }
 
   const outJs = `/**
- * Auto-generated precompiled WebAssembly statevector kernel binaries.
+ * Auto-generated precompiled WebAssembly kernel binaries (Statevector & Density Matrix Simulators).
  * Built by scripts/build-wasm.js via wabt. Zero runtime dependencies.
  */
 

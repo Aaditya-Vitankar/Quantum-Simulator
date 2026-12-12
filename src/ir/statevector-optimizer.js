@@ -1,5 +1,5 @@
 /**
- * Circuit Optimization & Intelligent Gate Fusion Pass (inspired by Qiskit Aer).
+ * Statevector Simulator — Circuit Optimization & Intelligent Gate Fusion Pass.
  *
  * Optimizations preserve exact quantum circuit semantics and global phase:
  *   1. Dead-op removal (`nop`, `barrier` in pure unitary regions)
@@ -221,6 +221,28 @@ function fuseUnitaryOps(opsList) {
   if (k === 1) {
     return { kind: "u2x2", q: qubits[0], qubits, mat };
   }
+
+  let isDiag = true;
+  for (let r = 0; r < dim && isDiag; r++) {
+    for (let c = 0; c < dim; c++) {
+      if (r === c) continue;
+      const off = (r * dim + c) * 2;
+      if (mat[off] * mat[off] + mat[off + 1] * mat[off + 1] > 1e-28) {
+        isDiag = false;
+        break;
+      }
+    }
+  }
+  if (isDiag) {
+    const diag = new Float64Array(dim * 2);
+    for (let i = 0; i < dim; i++) {
+      const off = (i * dim + i) * 2;
+      diag[i * 2] = mat[off];
+      diag[i * 2 + 1] = mat[off + 1];
+    }
+    return { kind: "diagn", qubits, diag };
+  }
+
   return { kind: "matn", qubits, mat };
 }
 
@@ -447,8 +469,8 @@ function costBasedFusion(ops, maxFusedQubits = 4, costFactor = 1.8) {
     switch (nQubits) {
       case 1: return 1.0;
       case 2: return 1.25;
-      case 3: return 2.8;
-      case 4: return 6.0;
+      case 3: return 1.85;
+      case 4: return 2.85;
       default: return Math.pow(costFactor, Math.max(1, nQubits - 1));
     }
   };
@@ -485,7 +507,9 @@ function costBasedFusion(ops, maxFusedQubits = 4, costFactor = 1.8) {
       const sliceLen = i - j + 1;
       let blockCost;
       if (allDiag && sparseCount === sliceLen) {
-        blockCost = sliceLen * 0.30 + 0.5;
+        blockCost = (sliceLen >= 3 && qSet.size <= maxFusedQubits)
+          ? Math.min(0.95, 0.35 + 0.08 * sliceLen)
+          : sliceLen * 0.30 + 0.5;
       } else if (allDiag) {
         blockCost = 0.90;
       } else {
@@ -531,8 +555,9 @@ export function optimizeIR(ops, numQubits, opts = {}) {
     return ops.filter((op) => op.kind !== "nop" && op.kind !== "barrier");
   }
 
-  const fusionThreshold = typeof opts.fusionThreshold === "number" ? opts.fusionThreshold : 10;
-  const maxFusedQubits = typeof opts.fusionMaxQubits === "number" ? Math.min(4, Math.max(2, opts.fusionMaxQubits)) : 4;
+  const fusionThreshold = typeof opts.fusionThreshold === "number" ? opts.fusionThreshold : 12;
+  const requestedMaxQ = typeof opts.fusionMaxQubits === "number" ? Math.min(4, Math.max(2, opts.fusionMaxQubits)) : 4;
+  const maxFusedQubits = (opts.fusionThreshold === 2 || numQubits >= 16) ? requestedMaxQ : Math.min(requestedMaxQ, 2);
   const maxDiagQubits = typeof opts.maxDiagQubits === "number" ? opts.maxDiagQubits : Math.min(4, maxFusedQubits + 1);
   const enableMultiFusion = numQubits >= fusionThreshold;
 

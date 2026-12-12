@@ -1,11 +1,15 @@
-# Quantum Statevector Simulator
+# Quantum Statevector & Density Matrix Simulator
 
-A standalone, zero-dependency, browser-native **Quantum Statevector Simulator** combining a Qiskit Aer-inspired execution engine (`Float64`/`Float32` TypedArrays, precompiled WebAssembly `v128` SIMD, `SharedArrayBuffer` Worker Threads, optional WebGPU compute shaders, IR gate fusion, and single-pass `O(2^n + shots log shots)` sampling) with a full-featured `QuantumCircuit` modeling, import/export, and analysis API.
+A standalone, zero-dependency, browser-native **Quantum Statevector & Density Matrix Simulator** combining Qiskit Aer-inspired execution engines (`Float64`/`Float32` TypedArrays, precompiled WebAssembly `v128` SIMD, `SharedArrayBuffer` Worker Threads, optional WebGPU compute shaders, IR & superoperator gate fusion, and `O(2^n + shots log shots)` sampling) with a full-featured `QuantumCircuit` modeling, quantum noise, import/export, and analysis API.
 
 ---
 
 ## Key Capabilities
 
+- **Dual Quantum Execution Engines:**
+  - **Statevector Simulator (`method: "statevector"`, default):** Zero-allocation $O(2^n)$ engine supporting up to `26` qubits (`float64`, `1 GiB`) / `27` qubits (`float32`), topological gate fusion, and projective collapse.
+  - **Density Matrix Simulator (`method: "density_matrix"`):** Column-major $2n$-qubit vectorized mixed-state engine supporting up to `13` qubits (`float64`, `1 GiB`), full `NoiseModel` + CPTP channels, cross-column superoperator fusion, single-pass `1Q+CX+depol2q` / `CP` / `SWAP` WASM kernels, `trace()`, `purity()`, `entropy()`, `expectationValue()`, and `stateFidelity()`.
+  - **Hybrid Trajectory Simulator (`method: "statevector_trajectory"`):** Monte Carlo wavefunction unraveling extending noisy shot simulation beyond the density matrix ceiling ($n = 14\text{--}26$).
 - **Full `QuantumCircuit` Modeling & Simulation Toolkit:** 2D column-by-wire circuit builder, 55 built-in gates, recursive-descent expression parameters, global symbolic `params`, custom subcircuit gates, multi-controlled `MCX`/`MCU1` generators, classical registers (`cregs`), conditional `if(creg==val)` execution, mid-circuit measurement/reset, pure-state & entanglement analytics, 6 circuit importers, and 18+ framework/diagram exporters.
 - **Hardware-Adaptive Execution (`backend: "auto"`):**
   - `js` — sub-microsecond TypedArray kernels for small circuits (`<= 7` qubits) and universal fallback.
@@ -86,7 +90,38 @@ console.log(qc.stateAsString(true));
 
 - **[Complete User & API Manual](docs/MANUAL.md)** — Step-by-step tutorials, full `QuantumCircuit` property/method request & response reference (verified outputs), all 55 built-in gates, 6 importers, 18+ exporters (OpenQASM 2.0, Quil, Qobj, IonQ, Quirk, Qiskit, CUDA-Q, QuEST, PyQuil, AQASM/PyAQASM, Cirq, TFQ, Q#, Braket, SVG), backend selection, memory sizing, numerical/security guarantees, and error catalog.
 - **[Technical Architecture](docs/ARCHITECTURE.md)** — Internal IR, memory layout, WASM SIMD/worker kernels, exporter layer, optimizer, and bundle targets.
-- **[Benchmark & Scaling Report](docs/BENCHMARKS.md)** — 1–27 qubit × 1–1000 depth sweep vs Qiskit Aer & Qiskit `Statevector`, plus internal `JS` / `WASM-SIMD` / `WASM-Threads` scaling benchmarks.
+- **[Benchmark & Scaling Report](benchmark/reports/report.md)** — Empirical Node.js, Qiskit Aer, and browser (Chrome, Edge, Firefox) benchmark results and scaling charts for both Statevector and Density Matrix simulators.
+
+---
+
+## Density Matrix & Quantum Noise Simulation
+
+Enable noisy mixed-state simulation with `method: "density_matrix"` (up to **13 qubits** in `float64` / `1 GiB` by default, using $2n$-qubit vectorized superoperator execution across JS, WASM SIMD, Worker Threads, and WebGPU `float32`) or Monte Carlo unraveling with `method: "statevector_trajectory"`:
+
+```js
+import QuantumCircuit, {
+  NoiseModel,
+  depolarizingError,
+  thermalRelaxationError,
+  ReadoutError,
+} from "quantum-statevector-simulator";
+
+const noise = new NoiseModel();
+noise.addAllQubitQuantumError(depolarizingError(0.001, 1), ["h", "rx", "ry", "rz"]);
+noise.addAllQubitQuantumError(depolarizingError(0.01, 2), ["cx"]);
+noise.addAllQubitQuantumError(thermalRelaxationError(50e-6, 70e-6, 50e-9), ["h"]);
+noise.addAllQubitReadoutError(new ReadoutError([[0.98, 0.02], [0.02, 0.98]]));
+
+const qc = new QuantumCircuit(3);
+qc.setEngineOptions({ method: "density_matrix", precision: "float64" });
+qc.setNoiseModel(noise);
+qc.addGate("h", 0, 0);
+qc.addGate("cx", 1, [0, 1]);
+qc.addGate("cx", 2, [1, 2]);
+await qc.runAsync();
+
+console.log(qc.trace(), qc.purity(), qc.entropy(), qc.expectationValue("ZZZ"));
+```
 
 ---
 
@@ -94,7 +129,9 @@ console.log(qc.stateAsString(true));
 
 ```bash
 npm run build         # Compile WASM binaries and build dist/ bundles (ESM, UMD JS, UMD CJS)
-npm test              # Run automated unit, backend, and optional differential test suite
+npm test              # Run automated Statevector, Density Matrix, backend, and optional differential tests
 npm run test:browser  # Run headless cross-browser verification (Chrome, Edge, Firefox)
-npm run bench         # Run internal performance & backend scaling benchmarks
+npm run bench         # Run full dual-track benchmark suite (Node + Qiskit Aer + Browser + SVG reports)
+npm run bench:sv      # Run Statevector benchmark track in Node.js
+npm run bench:dm      # Run Density Matrix & Trajectory benchmark track in Node.js
 ```

@@ -1,5 +1,5 @@
 /**
- * WebAssembly & WebAssembly SIMD execution backend.
+ * WebAssembly & WebAssembly SIMD Execution Backend (shared by Statevector & Density Matrix Simulators).
  * Binds precompiled WASM modules directly to StateBuffer's linear WebAssembly.Memory
  * with zero array copying between JS and WASM.
  */
@@ -7,7 +7,16 @@
 import { WASM_BASE64, decodeBase64 } from "./wasm-bytes.js";
 import { WASM_HEADER_BYTES } from "../memory/state-buffer.js";
 import { detectCapabilities } from "../memory/capability-probe.js";
-import * as jsKernels from "./js-kernels.js";
+import * as jsKernels from "./statevector-kernels.js";
+import {
+  applyDMDepolarize1Q,
+  applyDMResetQubit,
+  applyDMDepolarize2Q,
+  applyDMCXDepol2Q,
+  applyDMCP2Q,
+  applyDMSwap2Q,
+  applyDMFusedCX2Q
+} from "./density-matrix-kernels.js";
 
 const HDR_MAT_BYTES = 0;
 const HDR_SORTED_Q_BYTES = 4096;
@@ -252,6 +261,30 @@ export class WasmExecutor {
         if (fn) { fn(dataPtr, op.q0, op.q1, 0, qtrN); return; }
         break;
       }
+      case "xx": {
+        const fn = isF64 ? ex.apply_xx_f64 : ex.apply_xx_f32;
+        if (fn) { fn(dataPtr, op.q0, op.q1, op.theta, 0, qtrN); return; }
+        break;
+      }
+      case "yy": {
+        const fn = isF64 ? ex.apply_yy_f64 : ex.apply_yy_f32;
+        if (fn) { fn(dataPtr, op.q0, op.q1, op.theta, 0, qtrN); return; }
+        break;
+      }
+      case "zz": {
+        const fn = isF64 ? ex.apply_zz_f64 : ex.apply_zz_f32;
+        if (fn) { fn(dataPtr, op.q0, op.q1, op.theta, 0, qtrN); return; }
+        break;
+      }
+      case "sub0110": {
+        const fn = isF64 ? ex.apply_sub0110_f64 : ex.apply_sub0110_f32;
+        if (fn) {
+          this.u2x2F64.set(op.mat);
+          fn(dataPtr, this.u2x2Ptr, op.q0, op.q1, 0, qtrN);
+          return;
+        }
+        break;
+      }
       case "ccx": {
         const fn = isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32;
         if (fn && n >= 3) {
@@ -311,6 +344,69 @@ export class WasmExecutor {
           this.hdrF64.set(op.mat, 0);
           this._writeSortedAndOffsets(op.qubits);
           fnN(dataPtr, op.qubits.length, HDR_SCRATCH_BYTES, 0, 1 << (n - op.qubits.length));
+          return;
+        }
+        break;
+      }
+      case "dm_depolarize1q": {
+        const fn = isF64 ? ex.dm_depolarize1q_f64 : ex.dm_depolarize1q_f32;
+        if (fn) {
+          const p = op.p;
+          fn(dataPtr, op.q, op.qCol, 1 - p * 0.5, p * 0.5, 1 - p, 0, qtrN);
+          return;
+        }
+        break;
+      }
+      case "dm_reset": {
+        const fn = isF64 ? ex.dm_reset1q_f64 : ex.dm_reset1q_f32;
+        if (fn) {
+          fn(dataPtr, op.q, op.qCol ?? (op.q + (n >> 1)), 0, qtrN);
+          return;
+        }
+        break;
+      }
+      case "dm_depolarize2q": {
+        const fn = isF64 ? ex.dm_depolarize2q_f64 : ex.dm_depolarize2q_f32;
+        if (fn && n >= 4) {
+          const p = op.p;
+          fn(dataPtr, op.q0, op.q1, op.q0Col, op.q1Col, 1 - p, 0.25 * p, 0, 1 << (n - 4));
+          return;
+        }
+        break;
+      }
+      case "dm_cx_depol2q": {
+        const fn = isF64 ? ex.dm_cx_depol2q_f64 : ex.dm_cx_depol2q_f32;
+        if (fn && n >= 4) {
+          const p = op.p || 0;
+          fn(dataPtr, op.ctrl, op.tgt, op.ctrlCol, op.tgtCol, 1 - p, 0.25 * p, p !== 0 ? 1 : 0, 0, 1 << (n - 4));
+          return;
+        }
+        break;
+      }
+      case "dm_cp2q": {
+        const fn = isF64 ? ex.dm_cp2q_f64 : ex.dm_cp2q_f32;
+        if (fn && n >= 4) {
+          fn(dataPtr, op.q0, op.q1, op.q0Col, op.q1Col, op.cosL, op.sinL, 0, 1 << (n - 4));
+          return;
+        }
+        break;
+      }
+      case "dm_swap2q": {
+        const fn = isF64 ? ex.dm_swap2q_f64 : ex.dm_swap2q_f32;
+        if (fn && n >= 4) {
+          fn(dataPtr, op.q0, op.q1, op.q0Col, op.q1Col, 0, 1 << (n - 4));
+          return;
+        }
+        break;
+      }
+      case "dm_fused_cx_2q": {
+        const fn = isF64 ? ex.dm_fused_cx_2q_f64 : ex.dm_fused_cx_2q_f32;
+        if (fn && n >= 4) {
+          if (op.sC) this.hdrF64.set(op.sC, 0);
+          if (op.sT) this.hdrF64.set(op.sT, 32);
+          const p = op.p || 0;
+          const flags = (op.sC ? 1 : 0) | (op.sT ? 2 : 0) | (p !== 0 ? 4 : 0);
+          fn(dataPtr, op.ctrl, op.tgt, op.ctrlCol, op.tgtCol, 1 - p, 0.25 * p, flags, HDR_SCRATCH_BYTES, 0, 1 << (n - 4));
           return;
         }
         break;
@@ -411,6 +507,13 @@ export function applyOpOnViewJS(op, view, numQubits) {
     case "sub0110": jsKernels.applySubspace0110(view, numQubits, op.q0, op.q1, op.mat); return;
     case "diagn": jsKernels.applyDiagonalN(view, numQubits, op.qubits, op.diag); return;
     case "matn": jsKernels.applyMatrixN(view, numQubits, op.qubits, op.mat); return;
+    case "dm_depolarize1q": applyDMDepolarize1Q(view, numQubits >> 1, op.q, op.p); return;
+    case "dm_reset": applyDMResetQubit(view, numQubits >> 1, op.q); return;
+    case "dm_depolarize2q": applyDMDepolarize2Q(view, numQubits >> 1, op.q0, op.q1, op.p); return;
+    case "dm_cx_depol2q": applyDMCXDepol2Q(view, numQubits >> 1, op.ctrl, op.tgt, op.p || 0); return;
+    case "dm_cp2q": applyDMCP2Q(view, numQubits >> 1, op.q0, op.q1, op.cosL, op.sinL); return;
+    case "dm_swap2q": applyDMSwap2Q(view, numQubits >> 1, op.q0, op.q1); return;
+    case "dm_fused_cx_2q": applyDMFusedCX2Q(view, numQubits >> 1, op.ctrl, op.tgt, op.sC, op.sT, op.p || 0); return;
     default:
       throw new Error(`Unsupported kernel op kind "${op.kind}".`);
   }

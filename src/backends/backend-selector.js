@@ -96,8 +96,8 @@ export function selectBackend({
     return { backend: "js", storageMode: "arraybuffer", reason: "small-circuit-js" };
   }
 
-  // Async WebGPU: beneficial for deep float32 workloads >= 16 qubits when GPU buffer limits accommodate
-  if (isAsync && precision === "float32" && caps.webgpuAvailable && hasWebGPUExecutor && numQubits >= 16 && opCount >= 40) {
+  // Async WebGPU: beneficial for deep float32 workloads >= 22 qubits when GPU buffer limits accommodate
+  if (isAsync && precision === "float32" && caps.webgpuAvailable && hasWebGPUExecutor && numQubits >= 22 && opCount >= 80) {
     const neededBytes = Math.pow(2, numQubits) * 8;
     const maxGpuBytes = caps.webgpuLimits?.maxStorageBufferBindingSize || 0;
     if (neededBytes <= maxGpuBytes) {
@@ -133,9 +133,20 @@ export async function ensureBackendReadyAsync(backend) {
   else if (backend === "wasm") await compileWasmVariantAsync("scalar");
 }
 
+const syncExecutorCache = {
+  simd: null,
+  scalar: null
+};
+
 export function createSyncExecutor(backend) {
-  if (backend === "wasm-simd") return new WasmExecutor("simd");
-  if (backend === "wasm") return new WasmExecutor("scalar");
+  if (backend === "wasm-simd") {
+    if (!syncExecutorCache.simd) syncExecutorCache.simd = new WasmExecutor("simd");
+    return syncExecutorCache.simd;
+  }
+  if (backend === "wasm") {
+    if (!syncExecutorCache.scalar) syncExecutorCache.scalar = new WasmExecutor("scalar");
+    return syncExecutorCache.scalar;
+  }
   return {
     applyOp(op, stateBuffer) {
       applyOpOnViewJS(op, stateBuffer.refreshView(), stateBuffer.numQubits);

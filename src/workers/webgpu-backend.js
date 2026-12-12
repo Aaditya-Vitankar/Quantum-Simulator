@@ -1,11 +1,11 @@
 /**
- * Optional WebGPU Compute Shader Execution Backend.
+ * Optional WebGPU Compute Shader Execution Backend (Statevector & vectorized float32 Density Matrix).
  * Batches unitary 1-qubit and 2-qubit gate operations into dynamic-uniform GPU command buffers
  * over complex64 (`array<vec2<f32>>`) storage buffers and falls back gracefully when unavailable.
  */
 
 import { applyOpOnViewJS } from "../kernels/wasm-backend.js";
-import { applyResetQubit } from "../kernels/js-kernels.js";
+import { applyResetQubit } from "../kernels/statevector-kernels.js";
 import { CapabilityError, ExecutionTimeoutError } from "../errors.js";
 
 const SQRT1_2 = Math.SQRT1_2;

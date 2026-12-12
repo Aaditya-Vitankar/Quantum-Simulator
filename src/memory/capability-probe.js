@@ -113,6 +113,7 @@ export function detectCapabilities() {
     totalSystemMemoryBytes,
     maxSafeMemoryBytes: Math.max(256 * 1024 * 1024, defaultSafeCap),
     wasmMaxMemoryBytes: 2 * 1024 * 1024 * 1024, // 32-bit wasm safe ceiling (32768 pages)
+    nodeChecked: false,
     webgpuChecked: false,
     webgpuAvailable: false,
     webgpuLimits: null
@@ -126,7 +127,8 @@ export function detectCapabilities() {
  */
 export async function refineHostCapabilitiesAsync() {
   const caps = detectCapabilities();
-  if (caps.environment === "node") {
+  if (caps.environment === "node" && !caps.nodeChecked) {
+    caps.nodeChecked = true;
     try {
       const os = await import("node:os");
       const cpus = os.cpus();

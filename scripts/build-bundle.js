@@ -171,14 +171,28 @@ function main() {
 
   // Check exported names from index + errors so ESM bundle exposes explicit static named exports
   const esmBundle = `/**
- * Quantum Statevector Simulator — Browser/Node ESM Bundle
+ * Quantum Statevector & Density Matrix Simulator — Browser/Node ESM Bundle
  * Zero runtime dependencies. Built automatically by scripts/build-bundle.js.
  */
 ${core}
 export const QuantumCircuit = __entry.QuantumCircuit;
+export const NoiseModel = __entry.NoiseModel;
+export const QuantumError = __entry.QuantumError;
+export const ReadoutError = __entry.ReadoutError;
+export const pauliError = __entry.pauliError;
+export const depolarizingError = __entry.depolarizingError;
+export const bitFlipError = __entry.bitFlipError;
+export const phaseFlipError = __entry.phaseFlipError;
+export const bitPhaseFlipError = __entry.bitPhaseFlipError;
+export const amplitudeDampingError = __entry.amplitudeDampingError;
+export const phaseDampingError = __entry.phaseDampingError;
+export const thermalRelaxationError = __entry.thermalRelaxationError;
+export const resetError = __entry.resetError;
+export const coherentUnitaryError = __entry.coherentUnitaryError;
 export const detectCapabilities = __entry.detectCapabilities;
 export const refineHostCapabilitiesAsync = __entry.refineHostCapabilitiesAsync;
 export const estimateStatevectorMemory = __entry.estimateStatevectorMemory;
+export const estimateDensityMatrixMemory = __entry.estimateDensityMatrixMemory;
 export const StateBuffer = __entry.StateBuffer;
 export const warmUpWasmAsync = __entry.warmUpWasmAsync;
 export const errors = __entry.errors;
@@ -193,7 +207,7 @@ export default QuantumCircuit;
 `;
 
   const umdBundle = `/**
- * Quantum Statevector Simulator — Universal UMD Bundle (Browser global / AMD / CommonJS)
+ * Quantum Statevector & Density Matrix Simulator — Universal UMD Bundle (Browser global / AMD / CommonJS)
  * Zero runtime dependencies. Exposes global \`QuantumCircuit\` cleanly across browsers, workers, AMD, and CommonJS.
  */
 (function(root, factory) {

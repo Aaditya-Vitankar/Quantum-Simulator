@@ -67,7 +67,7 @@ test("Validation & typed error hierarchy", () => {
   assert.equal(qcClean._engineOptions.precision, "float64");
   assert.equal(qcClean._engineOptions.maxQubits, 26);
   assert.equal(qcClean._engineOptions.fusion, true);
-  assert.equal(qcClean._engineOptions.fusionThreshold, 10);
+  assert.equal(qcClean._engineOptions.fusionThreshold, 12);
   assert.equal(qcClean._engineOptions.fusionMaxQubits, 4);
   assert.equal(qcClean._engineOptions.parallelThreshold, 16);
   assert.throws(() => estimateStatevectorMemory(51, "float64"), MemoryLimitError);

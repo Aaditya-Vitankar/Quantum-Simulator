@@ -1,16 +1,37 @@
 /**
- * Public `QuantumCircuit` API backed by our independent
- * adaptive statevector engine (JS TypedArray, WebAssembly, WASM SIMD, Workers, WebGPU).
+ * Public `QuantumCircuit` API backed by our independent adaptive
+ * Statevector & Density Matrix engines (JS TypedArray, WebAssembly, WASM SIMD, Workers, WebGPU).
  */
 
 import { createBasicGates, getRawGateMatrix2D, resolveGateNumericParams } from "../ir/gate-definitions.js";
 import { compileCircuitToIR } from "../ir/circuit-ir.js";
-import { optimizeIR } from "../ir/optimizer.js";
+import { optimizeIR } from "../ir/statevector-optimizer.js";
+import { optimizeDensityMatrixIR } from "../ir/density-matrix-optimizer.js";
 import { StateBuffer } from "../memory/state-buffer.js";
 import { detectCapabilities, refineHostCapabilitiesAsync } from "../memory/capability-probe.js";
 import { selectBackend, createSyncExecutor, ensureBackendReadyAsync } from "../backends/backend-selector.js";
 import { applyOpOnViewJS, warmUpWasmAsync } from "../kernels/wasm-backend.js";
-import { applyResetQubit, applyX } from "../kernels/js-kernels.js";
+import { applyResetQubit, applyX } from "../kernels/statevector-kernels.js";
+import {
+  applyDMResetQubit,
+  applyDMProjectiveMeasure,
+  applyDMNonSelectiveMeasure,
+  computeDMDiagonalProbabilities,
+  sampleDMOutcomeIndex,
+  sampleDMMultishotHistogram,
+  computeDMTrace,
+  computeDMPurity,
+  partialTraceDM1Q,
+  computeDMBlochAngles,
+  computeDMTopStates
+} from "../kernels/density-matrix-kernels.js";
+import {
+  computeDMExpectationValue,
+  computeDMStateFidelity,
+  computeDMVonNeumannEntropy,
+  computeDMReducedMatrix
+} from "../sampling/density-matrix-metrics.js";
+import { executeTrajectorySampling, applyReadoutErrorsToBits } from "../workers/trajectory-runner.js";
 import {
   createRng,
   computeMarginalProbabilities,
@@ -20,7 +41,7 @@ import {
   partialTrace1Q,
   computeBlochAngles,
   computeTopStates
-} from "../sampling/measurement.js";
+} from "../sampling/statevector-measurement.js";
 import {
   ComplexValue,
   isComplexValue,
@@ -119,41 +140,66 @@ function generateGrayCode(numBits) {
   return result.map((dec) => binStr(dec, numBits));
 }
 
+let sharedBasicGatesTemplate = null;
+function getSharedBasicGates() {
+  if (!sharedBasicGatesTemplate) {
+    sharedBasicGatesTemplate = applyGateExportMetadata(createBasicGates());
+  }
+  return { ...sharedBasicGatesTemplate };
+}
+
 export class QuantumCircuit {
   /**
    * @param {number} [numQubits=1]
    */
   constructor(numQubits) {
-    this.basicGates = applyGateExportMetadata(createBasicGates());
+    this.basicGates = getSharedBasicGates();
     this._stateBuffer = new StateBuffer();
     this._stateProxy = createLazyStateProxy(this);
     this._customStateDict = null;
     this._engineOptions = {
+      method: "statevector",
       backend: "auto",
       precision: "float64",
       maxQubits: 26,
       maxMemoryBytes: undefined,
       fusion: true,
-      fusionThreshold: 10,
+      fusionThreshold: 12,
       fusionMaxQubits: 4,
       parallelThreshold: 16,
+      noiseModel: null,
+      trajectories: 1024,
       seed: undefined
     };
+    this._lastMethod = "statevector";
+    this._trajectoryResult = null;
     this._rng = createRng(undefined);
     this.init(numQubits);
   }
 
   /**
    * Configure persistent simulation engine defaults on this circuit instance.
-   * Defaults: `{ backend: "auto", precision: "float64", maxQubits: 26, fusion: true, fusionThreshold: 10, fusionMaxQubits: 4, parallelThreshold: 16 }`.
+   * Defaults: `{ method: "statevector", backend: "auto", precision: "float64", maxQubits: 26, fusion: true, fusionThreshold: 12, fusionMaxQubits: 4, parallelThreshold: 16 }`.
+   * When `method === "density_matrix"` and `maxQubits` is not overridden, the effective limit defaults to `13`.
    * @param {object} [opts]
    * @returns {QuantumCircuit}
    */
   setEngineOptions(opts = {}) {
+    const prevMethod = this._engineOptions.method;
     Object.assign(this._engineOptions, opts);
+    if (opts.method === "density_matrix" && prevMethod !== "density_matrix" && !("maxQubits" in opts) && this._engineOptions.maxQubits === 26) {
+      this._engineOptions.maxQubits = 13;
+    } else if (opts.method === "statevector" && prevMethod === "density_matrix" && !("maxQubits" in opts) && this._engineOptions.maxQubits === 13) {
+      this._engineOptions.maxQubits = 26;
+    }
     if ("seed" in opts) {
       this._rng = createRng(opts.seed);
     }
+    return this;
+  }
+
+  setNoiseModel(noiseModel) {
+    this._engineOptions.noiseModel = noiseModel || null;
     return this;
   }
 
@@ -215,7 +261,19 @@ export class QuantumCircuit {
   }
 
   getStatevectorView() {
+    if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+      throw new ValidationError(
+        "Statevector view is unavailable in density_matrix mode; use getDensityMatrixView() or densityMatrix()."
+      );
+    }
     return this._stateBuffer ? this._stateBuffer.refreshView() : null;
+  }
+
+  getDensityMatrixView() {
+    if (this._stateBuffer?.isDensityMatrix) {
+      return this._stateBuffer.refreshView();
+    }
+    return null;
   }
 
   dispose() {
@@ -340,11 +398,24 @@ export class QuantumCircuit {
 
   initState() {
     this.resetState();
+    this._trajectoryResult = null;
+    if (this._engineOptions.method === "density_matrix") {
+      if (this.numQubits <= 8) {
+        this._stateBuffer.allocateDensityMatrix(this.numQubits, this._engineOptions.precision || "float64", "arraybuffer", {
+          maxQubits: this._engineOptions.maxQubits,
+          maxMemoryBytes: this._engineOptions.maxMemoryBytes
+        });
+        this._stateBuffer.initDensityBasisState(0);
+      } else {
+        this._stateBuffer.dispose();
+      }
+      return;
+    }
     // Defer huge buffers for >16 qubits until run(), or allocate lightweight small buffers immediately
     if (this.numQubits <= 16) {
       this._ensureStateAllocated(this._engineOptions.precision || "float64", "arraybuffer");
       this._stateBuffer.initBasisState(0);
-    } else if (this._stateBuffer.view && this._stateBuffer.numQubits === this.numQubits) {
+    } else if (this._stateBuffer.view && !this._stateBuffer.isDensityMatrix && this._stateBuffer.numQubits === this.numQubits) {
       this._stateBuffer.initBasisState(0);
     } else {
       // Lightweight lazy |0> representation for unexecuted large circuits
@@ -353,8 +424,27 @@ export class QuantumCircuit {
   }
 
   _syncBufferReady(precision = null, storageMode = "arraybuffer") {
+    const isDM = this._lastMethod === "density_matrix" || this._engineOptions.method === "density_matrix" || this._stateBuffer?.isDensityMatrix;
+    if (isDM) {
+      const resolvedPrecision = precision || (this._stateBuffer.view ? this._stateBuffer.precision : (this._engineOptions.precision || "float64"));
+      const dmMaxQ = this._engineOptions.method === "density_matrix" ? this._engineOptions.maxQubits : 13;
+      if (
+        !this._stateBuffer.view ||
+        !this._stateBuffer.isDensityMatrix ||
+        this._stateBuffer.logicalQubits !== this.numQubits ||
+        (precision !== null && this._stateBuffer.precision !== resolvedPrecision) ||
+        (storageMode !== "arraybuffer" && this._stateBuffer.storageType !== storageMode)
+      ) {
+        this._stateBuffer.allocateDensityMatrix(this.numQubits, resolvedPrecision, storageMode, {
+          maxQubits: dmMaxQ,
+          maxMemoryBytes: this._engineOptions.maxMemoryBytes
+        });
+        this._stateBuffer.initDensityBasisState(0);
+      }
+      return this._stateBuffer.refreshView();
+    }
     const resolvedPrecision = precision || (this._stateBuffer.view ? this._stateBuffer.precision : (this._engineOptions.precision || "float64"));
-    const wasEmpty = !this._stateBuffer.view || this._stateBuffer.numQubits !== this.numQubits;
+    const wasEmpty = !this._stateBuffer.view || this._stateBuffer.isDensityMatrix || this._stateBuffer.numQubits !== this.numQubits;
     if (wasEmpty) {
       this._ensureStateAllocated(resolvedPrecision, storageMode);
       this._stateBuffer.initBasisState(0);
@@ -538,15 +628,25 @@ export class QuantumCircuit {
   isEmptyCell(col, wire) {
     if (this.gates[wire] && this.gates[wire][col]) return false;
     for (let w = 0; w < this.numQubits; w++) {
-      const gate = this.getGateAt(col, w);
-      if (gate) {
-        if (
-          gate.name === "measure" ||
-          (gate.options && gate.options.condition && gate.options.condition.creg) ||
-          (Math.min(...gate.wires) < wire && Math.max(...gate.wires) > wire)
-        ) {
-          return false;
+      const raw = this.gates[w]?.[col];
+      if (!raw) continue;
+      if (
+        raw.name === "measure" ||
+        (raw.options && raw.options.condition && raw.options.condition.creg)
+      ) {
+        return false;
+      }
+      if (raw.connector === 0) {
+        let minW = w;
+        let maxW = w;
+        for (let w2 = 0; w2 < this.numQubits; w2++) {
+          const c = this.gates[w2]?.[col];
+          if (c && c.id === raw.id) {
+            if (w2 < minW) minW = w2;
+            if (w2 > maxW) maxW = w2;
+          }
         }
+        if (minW < wire && maxW > wire) return false;
       }
     }
     return true;
@@ -1050,15 +1150,115 @@ export class QuantumCircuit {
   }
 
   /**
-   * Prepare initial statevector in `stateBuffer` from `initialValues` and `options`.
+   * Prepare initial statevector or density matrix in `stateBuffer` from `initialValues` and `options`.
    */
-  _initializeRunState(initialValues, options, precision, storageMode) {
+  _initializeRunState(initialValues, options, precision, storageMode, method = "statevector") {
+    const prevLastMethod = this._lastMethod;
+    this._lastMethod = method;
+    if (!options.continue) {
+      this.resetState();
+      this.stats.duration = 0;
+    }
+
+    let view;
+    if (method === "density_matrix") {
+      const dmMaxQ = options.maxQubits ?? (this._engineOptions.method === "density_matrix" ? this._engineOptions.maxQubits : 13);
+      view = this._stateBuffer.allocateDensityMatrix(this.numQubits, precision, storageMode, {
+        maxQubits: dmMaxQ,
+        maxMemoryBytes: options.maxMemoryBytes ?? this._engineOptions.maxMemoryBytes
+      });
+      if (!options.continue || prevLastMethod !== "density_matrix") {
+        this._stateBuffer.initDensityBasisState(0);
+      }
+
+      if (options.initialDensityMatrix) {
+        const dim = 1 << this.numQubits;
+        const src = options.initialDensityMatrix;
+        view.fill(0);
+        if (src instanceof Float64Array || src instanceof Float32Array) {
+          if (src.length !== dim * dim * 2) {
+            throw new ValidationError(`initialDensityMatrix typed length must be ${dim * dim * 2}.`);
+          }
+          view.set(src);
+        } else if (Array.isArray(src) && src.length === dim) {
+          for (let r = 0; r < dim; r++) {
+            for (let c = 0; c < dim; c++) {
+              const cell = src[r][c];
+              let re = 0, im = 0;
+              if (typeof cell === "number") re = cell;
+              else if (isComplexValue(cell)) { re = cell.re; im = cell.im; }
+              else if (Array.isArray(cell) && cell.length === 2) { re = Number(cell[0]); im = Number(cell[1]); }
+              if (!Number.isFinite(re) || !Number.isFinite(im)) throw new NumericalValidationError("Non-finite density matrix entry.");
+              const off = (r | (c << this.numQubits)) * 2;
+              view[off] = re;
+              view[off + 1] = im;
+            }
+          }
+        } else {
+          throw new ValidationError("options.initialDensityMatrix must be a 2^n x 2^n Array or interleaved TypedArray.");
+        }
+        const tr = computeDMTrace(view, this.numQubits);
+        if (!Number.isFinite(tr) || Math.abs(tr - 1) > 1e-6) {
+          throw new NumericalValidationError(`Invalid initialDensityMatrix trace (${tr}). Must equal 1.`);
+        }
+        return;
+      }
+
+      if (options.initialState) {
+        const dim = 1 << this.numQubits;
+        const psi = new Float64Array(dim * 2);
+        const src = options.initialState;
+        if (ArrayBuffer.isView(src) && src.length === dim * 2) psi.set(src);
+        else if (Array.isArray(src) || ArrayBuffer.isView(src)) {
+          for (let i = 0; i < Math.min(dim, src.length); i++) {
+            const raw = src[i];
+            if (typeof raw === "number") psi[i * 2] = raw;
+            else if (isComplexValue(raw)) { psi[i * 2] = raw.re; psi[i * 2 + 1] = raw.im; }
+            else if (Array.isArray(raw) && raw.length === 2) { psi[i * 2] = Number(raw[0]); psi[i * 2 + 1] = Number(raw[1]); }
+          }
+        } else {
+          throw new ValidationError("Unsupported initialState for density_matrix.");
+        }
+        let norm = 0;
+        for (let i = 0; i < psi.length; i++) norm += psi[i] * psi[i];
+        if (!Number.isFinite(norm) || norm <= 0) throw new NumericalValidationError("Invalid initialState norm.");
+        view.fill(0);
+        for (let r = 0; r < dim; r++) {
+          const pr = psi[r * 2], pi = psi[r * 2 + 1];
+          if (pr === 0 && pi === 0) continue;
+          for (let c = 0; c < dim; c++) {
+            const cr = psi[c * 2], ci = -psi[c * 2 + 1];
+            if (cr === 0 && ci === 0) continue;
+            const off = (r | (c << this.numQubits)) * 2;
+            view[off] = pr * cr - pi * ci;
+            view[off + 1] = pr * ci + pi * cr;
+          }
+        }
+        return;
+      }
+
+      if (!options.continue) {
+        let basisIdx = 0;
+        if (initialValues) {
+          if (!Array.isArray(initialValues)) throw new ValidationError("initialValues must be an array of 0/1 values.");
+          for (let wire = 0; wire < this.numQubits; wire++) {
+            if (initialValues[wire]) {
+              const bit = this.reverseBitOrder ? (this.numQubits - 1) - wire : wire;
+              basisIdx += Math.pow(2, bit);
+            }
+          }
+        }
+        this._stateBuffer.initDensityBasisState(basisIdx);
+      }
+      return;
+    }
+
     if (!options.continue) {
       this.initState();
       this.stats.duration = 0;
     }
 
-    const view = this._syncBufferReady(precision, storageMode);
+    view = this._syncBufferReady(precision, storageMode);
 
     if (options.initialState) {
       view.fill(0);
@@ -1167,11 +1367,26 @@ export class QuantumCircuit {
       if (executeOp) {
         if (op.kind === "measure") {
           const val = this.measure(op.wire, op.creg, op.cbit);
-          if (op.doReset) {
+          if (this._lastMethod === "density_matrix") {
+            const pArr = computeDMDiagonalProbabilities(this._stateBuffer.refreshView(), this.numQubits, this.reverseBitOrder);
+            const pOutcome = val === 1 ? pArr[op.wire] : 1 - pArr[op.wire];
+            if (pOutcome > 0) {
+              applyDMProjectiveMeasure(this._stateBuffer.refreshView(), this.numQubits, op.q, val, pOutcome);
+            }
+            if (op.doReset && val === 1) {
+              applyDMResetQubit(this._stateBuffer.refreshView(), this.numQubits, op.q);
+            }
+            this.collapsed = [];
+            this.prob = [];
+          } else if (op.doReset) {
             applyResetQubit(this._stateBuffer.refreshView(), this.numQubits, op.q, val);
             this.collapsed = [];
             this.prob = [];
           }
+        } else if (op.kind === "dm_reset") {
+          applyDMResetQubit(this._stateBuffer.refreshView(), this.numQubits, op.q);
+          this.collapsed = [];
+          this.prob = [];
         } else if (op.kind === "reset") {
           applyResetQubit(this._stateBuffer.refreshView(), this.numQubits, op.q, 0);
           this.collapsed = [];
@@ -1212,20 +1427,71 @@ export class QuantumCircuit {
       this._rng = createRng(this._engineOptions.seed);
     }
 
+    const method = options.method || this._engineOptions.method || "statevector";
+    const noiseModel = options.noiseModel !== undefined ? options.noiseModel : this._engineOptions.noiseModel;
     const precision = options.precision || this._engineOptions.precision || "float64";
     const requestedBackend = options.backend || this._engineOptions.backend || "auto";
     const hasCallbacks = Boolean(options.onGate || options.onColumn);
 
     const rawIR = compileCircuitToIR(this, options);
-    const irOps = optimizeIR(rawIR, this.numQubits, {
-      fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
-      fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
-      fusionMaxQubits: options.fusionMaxQubits ?? this._engineOptions.fusionMaxQubits,
-      preserveCallbacks: hasCallbacks
-    });
 
+    if (method === "statevector_trajectory") {
+      const startDate = new Date();
+      const t0 = performance.now();
+      const shots = options.trajectories ?? options.shots ?? this._engineOptions.trajectories ?? this._engineOptions.shots ?? 1024;
+      const rng = this._rng || (this._rng = createRng(this._engineOptions.seed));
+      let initBasis = 0;
+      if (Array.isArray(initialValues)) {
+        for (let w = 0; w < this.numQubits; w++) {
+          if (initialValues[w]) initBasis += Math.pow(2, this.reverseBitOrder ? (this.numQubits - 1) - w : w);
+        }
+      }
+      const traj = executeTrajectorySampling({
+        rawIR,
+        numQubits: this.numQubits,
+        noiseModel,
+        shots,
+        precision,
+        maxQubits: options.maxQubits ?? this._engineOptions.maxQubits,
+        rng,
+        reverseBitOrder: this.reverseBitOrder,
+        initialBasisIndex: initBasis
+      });
+      this._trajectoryResult = traj;
+      this._lastMethod = "statevector_trajectory";
+      this.prob = traj.probabilities;
+      const t1 = performance.now();
+      this.stats = {
+        duration: Math.round((t1 - t0) * 1000) / 1000,
+        start: startDate,
+        end: new Date(),
+        backend: "js-trajectory",
+        backendReason: "statevector-trajectory",
+        originalOps: rawIR.length,
+        optimizedOps: rawIR.length,
+        memoryBytes: Math.pow(2, this.numQubits) * (precision === "float64" ? 16 : 8)
+      };
+      return;
+    }
+
+    const isDM = method === "density_matrix";
+    const irOps = isDM
+      ? optimizeDensityMatrixIR(rawIR, this.numQubits, noiseModel, {
+          fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
+          fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
+          fusionMaxQubits: options.fusionMaxQubits ?? this._engineOptions.fusionMaxQubits,
+          preserveCallbacks: hasCallbacks
+        })
+      : optimizeIR(rawIR, this.numQubits, {
+          fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
+          fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
+          fusionMaxQubits: options.fusionMaxQubits ?? this._engineOptions.fusionMaxQubits,
+          preserveCallbacks: hasCallbacks
+        });
+
+    const effectiveQubits = isDM ? 2 * this.numQubits : this.numQubits;
     const selection = selectBackend({
-      numQubits: this.numQubits,
+      numQubits: effectiveQubits,
       opCount: irOps.length,
       isAsync: false,
       precision,
@@ -1236,7 +1502,26 @@ export class QuantumCircuit {
     const startDate = new Date();
     const t0 = performance.now();
 
-    this._initializeRunState(initialValues, options, precision, selection.storageMode);
+    const parallelZeroDM = (
+      isDM &&
+      selection.backend === "wasm-threads" &&
+      effectiveQubits >= 22 &&
+      initialValues === undefined &&
+      !options.initialState &&
+      !this._initialState
+    );
+    if (parallelZeroDM) {
+      this._stateBuffer.allocateDensityMatrix(this.numQubits, precision, selection.storageMode);
+      this.prob = [];
+      this.collapsed = [];
+      for (const name of Object.keys(this.cregs)) {
+        if (Array.isArray(this.cregs[name])) this.cregs[name].fill(0);
+      }
+      this.stats = { ...this.stats, duration: 0 };
+      irOps.unshift({ kind: "dm_zero_init" });
+    } else {
+      this._initializeRunState(initialValues, options, precision, selection.storageMode, method);
+    }
     this.stats.start = startDate;
     const executor = createSyncExecutor(selection.backend);
     this._executeOpsSync(irOps, executor, options);
@@ -1255,6 +1540,7 @@ export class QuantumCircuit {
     this._lastExecutor = executor;
     this._lastPrecision = precision;
     this._lastStorageMode = selection.storageMode;
+    this._lastMethod = method;
   }
 
   /**
@@ -1275,27 +1561,44 @@ export class QuantumCircuit {
     }
 
     await refineHostCapabilitiesAsync();
+    const method = options.method || this._engineOptions.method || "statevector";
+    const noiseModel = options.noiseModel !== undefined ? options.noiseModel : this._engineOptions.noiseModel;
     const precision = options.precision || this._engineOptions.precision || "float64";
     const requestedBackend = options.backend || this._engineOptions.backend || "auto";
     const hasCallbacks = Boolean(options.onGate || options.onColumn);
 
+    if (method === "statevector_trajectory") {
+      this.run(initialValues, options);
+      return;
+    }
+
     const rawIR = compileCircuitToIR(this, options);
+    const isDM = method === "density_matrix";
+    const effectiveQubits = isDM ? 2 * this.numQubits : this.numQubits;
     const caps = detectCapabilities();
     const mayUseWebGPU = Boolean(asyncWebGPUExecutorFactory) && (
       requestedBackend === "webgpu" ||
-      (requestedBackend === "auto" && precision === "float32" && caps.webgpuAvailable && this.numQubits >= 16)
+      (requestedBackend === "auto" && precision === "float32" && caps.webgpuAvailable && effectiveQubits >= 22)
     );
     const defaultFusionMaxQ = mayUseWebGPU ? Math.min(2, this._engineOptions.fusionMaxQubits) : this._engineOptions.fusionMaxQubits;
-    const irOps = optimizeIR(rawIR, this.numQubits, {
-      fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
-      fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
-      fusionMaxQubits: options.fusionMaxQubits ?? defaultFusionMaxQ,
-      maxDiagQubits: mayUseWebGPU ? 2 : undefined,
-      preserveCallbacks: hasCallbacks
-    });
+    const irOps = isDM
+      ? optimizeDensityMatrixIR(rawIR, this.numQubits, noiseModel, {
+          fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
+          fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
+          fusionMaxQubits: options.fusionMaxQubits ?? defaultFusionMaxQ,
+          allowCustomDMKernels: !mayUseWebGPU,
+          preserveCallbacks: hasCallbacks
+        })
+      : optimizeIR(rawIR, this.numQubits, {
+          fusion: options.fusion !== undefined ? options.fusion : this._engineOptions.fusion,
+          fusionThreshold: options.fusionThreshold ?? this._engineOptions.fusionThreshold,
+          fusionMaxQubits: options.fusionMaxQubits ?? defaultFusionMaxQ,
+          maxDiagQubits: mayUseWebGPU ? 2 : undefined,
+          preserveCallbacks: hasCallbacks
+        });
 
     const selection = selectBackend({
-      numQubits: this.numQubits,
+      numQubits: effectiveQubits,
       opCount: irOps.length,
       isAsync: true,
       precision,
@@ -1310,7 +1613,26 @@ export class QuantumCircuit {
     const startDate = new Date();
     const t0 = performance.now();
 
-    this._initializeRunState(initialValues, options, precision, selection.storageMode);
+    const parallelZeroDM = (
+      isDM &&
+      selection.backend === "wasm-threads" &&
+      effectiveQubits >= 22 &&
+      initialValues === undefined &&
+      !options.initialState &&
+      !this._initialState
+    );
+    if (parallelZeroDM) {
+      this._stateBuffer.allocateDensityMatrix(this.numQubits, precision, selection.storageMode);
+      this.prob = [];
+      this.collapsed = [];
+      for (const name of Object.keys(this.cregs)) {
+        if (Array.isArray(this.cregs[name])) this.cregs[name].fill(0);
+      }
+      this.stats = { ...this.stats, duration: 0 };
+      irOps.unshift({ kind: "dm_zero_init" });
+    } else {
+      this._initializeRunState(initialValues, options, precision, selection.storageMode, method);
+    }
     this.stats.start = startDate;
 
     if (selection.backend === "webgpu" && asyncWebGPUExecutorFactory) {
@@ -1336,6 +1658,7 @@ export class QuantumCircuit {
     this._lastCompiledIR = irOps;
     this._lastPrecision = precision;
     this._lastStorageMode = selection.storageMode;
+    this._lastMethod = method;
   }
 
   continue() {
@@ -1565,7 +1888,9 @@ export class QuantumCircuit {
     }
     const view = this._syncBufferReady(null, "arraybuffer");
     const rng = this._rng || (this._rng = createRng(this._engineOptions.seed));
-    const outcomeIdx = sampleSingleOutcomeIndex(view, this.numQubits, rng);
+    const outcomeIdx = this._lastMethod === "density_matrix"
+      ? sampleDMOutcomeIndex(view, this.numQubits, rng)
+      : sampleSingleOutcomeIndex(view, this.numQubits, rng);
     this.collapsed = basisIndexToBitArray(outcomeIdx, this.numQubits, this.reverseBitOrder);
     return this.collapsed;
   }
@@ -1600,8 +1925,13 @@ export class QuantumCircuit {
     }
     const rng = this._rng || (this._rng = createRng(this._engineOptions.seed));
 
+    if (this._lastMethod === "statevector_trajectory" && this._trajectoryResult) {
+      return { ...this._trajectoryResult.counts };
+    }
+
+    let counts;
     if (forceRerun) {
-      const counts = {};
+      counts = {};
       const iv = this.lastRunArguments.initialValues;
       const opts = this.lastRunArguments.options || {};
       // Reuse compiled IR & allocated buffer across shots!
@@ -1612,25 +1942,93 @@ export class QuantumCircuit {
       const executor = this._lastExecutor || createSyncExecutor("js");
       const precision = this._lastPrecision || this._engineOptions.precision || "float64";
       const storageMode = this._lastStorageMode || "arraybuffer";
+      const runMethod = this._lastMethod || "statevector";
 
       for (let s = 0; s < shots; s++) {
         const bitStr = this.measureAll(true).slice().reverse().join("");
         counts[bitStr] = (counts[bitStr] || 0) + 1;
         if (s < shots - 1) {
-          this._initializeRunState(iv, opts, precision, storageMode);
+          this._initializeRunState(iv, opts, precision, storageMode, runMethod);
           this._executeOpsSync(irOps, executor, opts);
         }
       }
-      return counts;
+    } else {
+      const view = this._syncBufferReady(null, "arraybuffer");
+      counts = this._lastMethod === "density_matrix"
+        ? sampleDMMultishotHistogram(view, this.numQubits, shots, rng)
+        : sampleMultishotHistogram(view, this.numQubits, shots, rng);
     }
 
-    const view = this._syncBufferReady(null, "arraybuffer");
-    return sampleMultishotHistogram(view, this.numQubits, shots, rng);
+    const noiseModel = (this.lastRunArguments?.options?.noiseModel !== undefined ? this.lastRunArguments.options.noiseModel : this._engineOptions.noiseModel);
+    if (noiseModel && typeof noiseModel.hasReadoutErrors === "function" && noiseModel.hasReadoutErrors()) {
+      const roErrors = noiseModel.getReadoutErrors(this.numQubits);
+      const nQ = this.numQubits;
+      if (nQ <= 30) {
+        const activeRO = [];
+        for (let q = 0; q < nQ; q++) {
+          const err = roErrors[q];
+          if (err && err.matrix && (err.matrix[0] < 1 || err.matrix[2] > 0)) {
+            activeRO.push({ bitMask: 1 << q, p00: err.matrix[0], p01: err.matrix[2] });
+          }
+        }
+        if (activeRO.length === 0) return counts;
+        const useTyped = nQ <= 16;
+        const arrCounts = useTyped ? new Int32Array(1 << nQ) : null;
+        const mapCounts = useTyped ? null : new Map();
+        for (const [bitStr, cnt] of Object.entries(counts)) {
+          const baseMask = parseInt(bitStr, 2) | 0;
+          for (let s = 0; s < cnt; s++) {
+            let m = baseMask;
+            for (let k = 0; k < activeRO.length; k++) {
+              const ro = activeRO[k];
+              if ((m & ro.bitMask) === 0) {
+                if (rng() >= ro.p00) m |= ro.bitMask;
+              } else {
+                if (rng() < ro.p01) m &= ~ro.bitMask;
+              }
+            }
+            if (useTyped) arrCounts[m]++;
+            else mapCounts.set(m, (mapCounts.get(m) || 0) + 1);
+          }
+        }
+        const noisyCounts = {};
+        if (useTyped) {
+          for (let m = 0; m < arrCounts.length; m++) {
+            const c = arrCounts[m];
+            if (c > 0) noisyCounts[m.toString(2).padStart(nQ, "0")] = c;
+          }
+        } else {
+          for (const [m, c] of mapCounts.entries()) {
+            noisyCounts[m.toString(2).padStart(nQ, "0")] = c;
+          }
+        }
+        return noisyCounts;
+      }
+      const noisyCounts = {};
+      for (const [bitStr, cnt] of Object.entries(counts)) {
+        const baseBits = bitStr.split("").reverse().map((ch) => (ch === "1" ? 1 : 0));
+        for (let s = 0; s < cnt; s++) {
+          const b = baseBits.slice(0);
+          applyReadoutErrorsToBits(b, roErrors, rng);
+          const outKey = b.reverse().join("");
+          noisyCounts[outKey] = (noisyCounts[outKey] || 0) + 1;
+        }
+      }
+      return noisyCounts;
+    }
+
+    return counts;
   }
 
   probabilities() {
+    if (this._lastMethod === "statevector_trajectory" && this._trajectoryResult) {
+      this.prob = this._trajectoryResult.probabilities.slice(0);
+      return this.prob;
+    }
     const view = this._syncBufferReady(null, "arraybuffer");
-    this.prob = computeMarginalProbabilities(view, this.numQubits, this.reverseBitOrder);
+    this.prob = this._lastMethod === "density_matrix"
+      ? computeDMDiagonalProbabilities(view, this.numQubits, this.reverseBitOrder)
+      : computeMarginalProbabilities(view, this.numQubits, this.reverseBitOrder);
     return this.prob;
   }
 
@@ -1652,6 +2050,18 @@ export class QuantumCircuit {
       );
     }
     const view = this._syncBufferReady(null, "arraybuffer");
+    if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+      const density = new Array(numAmplitudes);
+      for (let row = 0; row < numAmplitudes; row++) {
+        const r = new Array(numAmplitudes);
+        for (let col = 0; col < numAmplitudes; col++) {
+          const off = (row | (col << this.numQubits)) * 2;
+          r[col] = new ComplexValue(view[off], view[off + 1]);
+        }
+        density[row] = r;
+      }
+      return density;
+    }
     const density = new Array(numAmplitudes);
     for (let row = 0; row < numAmplitudes; row++) {
       const rr = view[row * 2];
@@ -1668,16 +2078,26 @@ export class QuantumCircuit {
   }
 
   partialTrace(qubit) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    if (Array.isArray(qubit)) {
+      if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+        return computeDMReducedMatrix(view, this.numQubits, qubit, this.reverseBitOrder);
+      }
+      throw new ValidationError("Multi-qubit partialTrace array requires density_matrix mode.");
+    }
     if (!Number.isInteger(qubit) || qubit < 0 || qubit >= this.numQubits) {
       throw new ValidationError(`Invalid qubit index ${qubit} in partialTrace.`);
     }
-    const view = this._syncBufferReady(null, "arraybuffer");
-    return partialTrace1Q(view, this.numQubits, qubit, this.reverseBitOrder);
+    return (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix)
+      ? partialTraceDM1Q(view, this.numQubits, qubit, this.reverseBitOrder)
+      : partialTrace1Q(view, this.numQubits, qubit, this.reverseBitOrder);
   }
 
   angles() {
     const view = this._syncBufferReady(null, "arraybuffer");
-    return computeBlochAngles(view, this.numQubits, this.reverseBitOrder);
+    return (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix)
+      ? computeDMBlochAngles(view, this.numQubits, this.reverseBitOrder)
+      : computeBlochAngles(view, this.numQubits, this.reverseBitOrder);
   }
 
   /**
@@ -1688,7 +2108,9 @@ export class QuantumCircuit {
   topStates(limit = 1024, reverseBits) {
     const view = this._syncBufferReady(null, "arraybuffer");
     const rev = reverseBits !== undefined ? Boolean(reverseBits) : this.reverseBitOrder;
-    return computeTopStates(view, this.numQubits, limit, rev);
+    return (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix)
+      ? computeDMTopStates(view, this.numQubits, limit, rev)
+      : computeTopStates(view, this.numQubits, limit, rev);
   }
 
   /**
@@ -1701,11 +2123,116 @@ export class QuantumCircuit {
     const view = this._syncBufferReady(null, "arraybuffer");
     const topK = options.topK ?? 1024;
     const rev = options.reverseBits !== undefined ? Boolean(options.reverseBits) : this.reverseBitOrder;
-    const probabilities = computeMarginalProbabilities(view, this.numQubits, rev);
+    const isDM = this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix;
+    const probabilities = isDM
+      ? computeDMDiagonalProbabilities(view, this.numQubits, rev)
+      : computeMarginalProbabilities(view, this.numQubits, rev);
     this.prob = probabilities;
-    const angles = computeBlochAngles(view, this.numQubits, rev);
-    const topStates = computeTopStates(view, this.numQubits, topK, rev);
+    const angles = isDM
+      ? computeDMBlochAngles(view, this.numQubits, rev)
+      : computeBlochAngles(view, this.numQubits, rev);
+    const topStates = isDM
+      ? computeDMTopStates(view, this.numQubits, topK, rev)
+      : computeTopStates(view, this.numQubits, topK, rev);
     return { topStates, probabilities, angles };
+  }
+
+  trace() {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+      return computeDMTrace(view, this.numQubits);
+    }
+    let norm = 0;
+    for (let i = 0; i < view.length; i++) norm += view[i] * view[i];
+    return norm;
+  }
+
+  purity() {
+    if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+      const mode = this._stateBuffer?.storageMode;
+      if (mode === "wasm" || mode === "wasm-shared") {
+        const exec = createSyncExecutor("wasm-simd");
+        if (exec) return exec.norm(this._stateBuffer);
+      }
+      const view = this._syncBufferReady(null, "arraybuffer");
+      return computeDMPurity(view, this.numQubits);
+    }
+    const view = this._syncBufferReady(null, "arraybuffer");
+    let norm = 0;
+    for (let i = 0; i < view.length; i++) norm += view[i] * view[i];
+    return norm * norm;
+  }
+
+  entropy(base = 2) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+      return computeDMVonNeumannEntropy(view, this.numQubits, base);
+    }
+    return 0; // Pure state has zero von Neumann entropy
+  }
+
+  expectationValue(observable) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+      return computeDMExpectationValue(view, this.numQubits, observable, this.reverseBitOrder);
+    }
+    // Statevector pure expectation: construct local bra-ket or build DM for small n
+    const N = 1 << this.numQubits;
+    if (typeof observable === "string") {
+      // O(2^n) Pauli expectation <psi|P|psi>
+      let xMask = 0, zMask = 0, yCount = 0;
+      for (let w = 0; w < this.numQubits; w++) {
+        const ch = observable[this.numQubits - 1 - w];
+        const bit = this.reverseBitOrder ? (this.numQubits - 1) - w : w;
+        if (ch === "X") xMask |= (1 << bit);
+        else if (ch === "Y") { xMask |= (1 << bit); zMask |= (1 << bit); yCount++; }
+        else if (ch === "Z") zMask |= (1 << bit);
+        else if (ch !== "I") throw new ValidationError(`Invalid Pauli character "${ch}".`);
+      }
+      let sr = 0, si = 0;
+      for (let r = 0; r < N; r++) {
+        const c = r ^ xMask;
+        let bits = r & zMask, parity = 0;
+        while (bits) { parity ^= 1; bits &= bits - 1; }
+        const sgn = parity ? -1 : 1;
+        const rr = view[r * 2], ri = -view[r * 2 + 1];
+        const cr = view[c * 2], ci = view[c * 2 + 1];
+        sr += sgn * (rr * cr - ri * ci);
+        si += sgn * (rr * ci + ri * cr);
+      }
+      const mod = yCount & 3;
+      if (mod === 1) return -si;
+      if (mod === 2) return -sr;
+      if (mod === 3) return si;
+      return sr;
+    }
+    throw new ValidationError("General matrix/sum expectationValue() requires density_matrix mode or a Pauli string.");
+  }
+
+  stateFidelity(target) {
+    const view = this._syncBufferReady(null, "arraybuffer");
+    if (this._lastMethod === "density_matrix" || this._stateBuffer?.isDensityMatrix) {
+      return computeDMStateFidelity(view, this.numQubits, target);
+    }
+    const N = 1 << this.numQubits;
+    if (Array.isArray(target) || ArrayBuffer.isView(target)) {
+      let ovR = 0, ovI = 0;
+      const isInterleaved = (target instanceof Float64Array || target instanceof Float32Array) && target.length === 2 * N;
+      for (let i = 0; i < N; i++) {
+        const vr = view[i * 2], vi = view[i * 2 + 1];
+        let tr = 0, ti = 0;
+        if (isInterleaved) { tr = target[i * 2]; ti = target[i * 2 + 1]; }
+        else {
+          const el = target[i];
+          if (typeof el === "number") tr = el;
+          else if (isComplexValue(el)) { tr = el.re; ti = el.im; }
+        }
+        ovR += tr * vr + ti * vi;
+        ovI += tr * vi - ti * vr;
+      }
+      return ovR * ovR + ovI * ovI;
+    }
+    throw new ValidationError("stateFidelity target must be a statevector (or density matrix in density_matrix mode).");
   }
 
   getBipartiteState(q1, q2) {

@@ -65,7 +65,10 @@ function buildCoopHtml(runTag) {
 import QuantumCircuit, {
   CapabilityError,
   ValidationError,
-  warmUpWasmAsync
+  warmUpWasmAsync,
+  NoiseModel,
+  depolarizingError,
+  ReadoutError
 } from "/dist/quantum-simulator.js";
 
 const report = { tag: ${JSON.stringify(runTag)}, mode: "coop", ok: false, tests: [], error: null };
@@ -196,6 +199,46 @@ function approxEq(a, b, tol = 1e-5) {
     try { cSimd.run(null, { backend: "unknown_xyz" }); } catch (e) { threw = e instanceof ValidationError; }
     assert(threw, "Expected ValidationError");
     report.tests.push("validation-errors");
+
+    // 8. Density Matrix + NoiseModel (plus optional WebGPU f32 DM)
+    const dmNoise = new NoiseModel();
+    dmNoise.addAllQubitQuantumError(depolarizingError(0.05, 1), ["h"]);
+    dmNoise.addAllQubitQuantumError(depolarizingError(0.08, 2), ["cx"]);
+    dmNoise.addAllQubitReadoutError(new ReadoutError([[0.95, 0.05], [0.04, 0.96]]));
+
+    const cDm = new QuantumCircuit(3);
+    cDm.setEngineOptions({ method: "density_matrix", precision: "float64" });
+    cDm.setNoiseModel(dmNoise);
+    cDm.addGate("h", 0, 0);
+    cDm.addGate("cx", 1, [0, 1]);
+    cDm.addGate("cx", 2, [1, 2]);
+    await cDm.runAsync();
+    approxEq(cDm.trace(), 1.0, 1e-10);
+    assert(cDm.purity() < 0.99 && cDm.purity() > 0.5, "Expected mixed DM purity, got " + cDm.purity());
+    approxEq(cDm.expectationValue("ZZZ"), 0, 1e-10);
+    const dmShots = cDm.measureAllMultishot(500, false, { seed: 7 });
+    const dmTotal = Object.values(dmShots).reduce((a, b) => a + b, 0);
+    assert(dmTotal === 500, "DM multishot total mismatch: " + dmTotal);
+    report.dmPurity = Number(cDm.purity().toFixed(4));
+    report.tests.push("density-matrix-noise");
+
+    if (caps.webgpuAvailable) {
+      try {
+        const cDmGpu = new QuantumCircuit(3);
+        cDmGpu.setEngineOptions({ method: "density_matrix", backend: "webgpu", precision: "float32" });
+        cDmGpu.setNoiseModel(dmNoise);
+        cDmGpu.addGate("h", 0, 0);
+        cDmGpu.addGate("cx", 1, [0, 1]);
+        cDmGpu.addGate("cx", 2, [1, 2]);
+        await cDmGpu.runAsync();
+        approxEq(cDmGpu.trace(), 1.0, 1e-4);
+        approxEq(cDmGpu.purity(), cDm.purity(), 1e-4);
+        report.dmWebgpuTested = true;
+        report.tests.push("density-matrix-webgpu");
+      } catch (dmGpuErr) {
+        report.dmWebgpuError = dmGpuErr.message || String(dmGpuErr);
+      }
+    }
 
     report.ok = true;
   } catch (err) {

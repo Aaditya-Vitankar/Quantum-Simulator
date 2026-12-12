@@ -1,7 +1,7 @@
 {
   "name": "quantum-statevector-simulator",
   "version": "1.0.0",
-  "description": "High-performance browser-native adaptive Quantum Statevector Simulator (JS, WebAssembly SIMD, Worker Threads, WebGPU)",
+  "description": "High-performance browser-native adaptive Quantum Statevector & Density Matrix Simulator (JS, WebAssembly SIMD, Worker Threads, WebGPU)",
   "type": "module",
   "main": "./dist/quantum-simulator.umd.cjs",
   "module": "./src/index.js",
@@ -34,13 +34,18 @@
     "build": "npm run build:wasm && npm run build:bundle",
     "test": "node --test test/*.test.js",
     "test:browser": "node test/browser-runner.js",
-    "bench": "node benchmark/run-benchmarks.js",
+    "bench": "node benchmark/run-benchmarks.mjs",
+    "bench:sv": "node benchmark/runners/node-runner.mjs --track=sv",
+    "bench:dm": "node benchmark/runners/node-runner.mjs --track=dm",
+    "bench:report": "node benchmark/reports/generate-report.mjs",
     "prepublishOnly": "npm run build && npm test"
   },
   "keywords": [
     "quantum",
     "quantum-computing",
     "statevector",
+    "density-matrix",
+    "quantum-noise",
     "simulator",
     "webassembly",
     "simd",

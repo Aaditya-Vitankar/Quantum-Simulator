@@ -448,6 +448,8 @@ export function compileCircuitToIR(circuit, options = {}) {
     }
 
     const op = evalGateToIR(gateName, gateDef, wires, gateOptions, { ...globalVars, ...paramScope }, reverseBitOrder, numQubits);
+    op.gateName = gateName;
+    op.rawWires = wires.slice(0);
     op.condition = cond;
     op.col = topLevel ? col : -1;
     op.wire = topLevel ? wire : -1;

@@ -1,0 +1,29 @@
+{
+  "version": "1.0.0",
+  "seedBase": 1592590336,
+  "cases": [
+    { "id": "SV-A01", "track": "sv", "category": "A", "desc": "Cold startup + phase breakdown (compile/opt/init/exec/sample)", "qubits": [2, 8, 12, 16, 18, 20, 22, 24], "runs": 3 },
+    { "id": "SV-B01", "track": "sv", "category": "B", "desc": "Brickwall RY+RZ+CX depth 20 scaling sweep", "qubits": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24], "precisions": ["float64", "float32"], "runs": 3 },
+    { "id": "SV-C01", "track": "sv", "category": "C", "desc": "Depth sweep d in {1,10,50,100,250,500,1000} randomized native gates", "qubits": [10, 16], "depths": [1, 10, 50, 100, 250, 500, 1000], "runs": 3 },
+    { "id": "SV-D01", "track": "sv", "category": "D", "desc": "Gate-family & wire-stride microbenchmarks (low=0 vs high=n-1)", "qubits": 20, "reps": 30, "gates": ["x", "y", "z", "h", "s", "t", "rx", "ry", "rz", "cx", "cy", "cz", "cp", "swap", "xx", "ccx"], "runs": 3 },
+    { "id": "SV-D02", "track": "sv", "category": "D", "desc": "Multi-controlled MCX/MCU1 scaling (k=3,6,10,16)", "qubits": 20, "controls": [3, 6, 10, 16], "runs": 3 },
+    { "id": "SV-E01", "track": "sv", "category": "E", "desc": "Canonical families: Product, GHZ, W-state, QFT, Grover, VQE-HEA, QAOA", "qubits": [8, 12, 16, 20], "families": ["product", "ghz", "wstate", "qft", "grover", "vqe_hea", "qaoa"], "runs": 3 },
+    { "id": "SV-F01", "track": "sv", "category": "F", "desc": "Memory overhead R_mem vs O(2^n) & dispose() retention", "qubits": [16, 20, 24, 26], "precisions": ["float64", "float32"], "runs": 2 },
+    { "id": "SV-G01", "track": "sv", "category": "G", "desc": "Shot sampling: GHZ vs W-state vs Haar-random uniform", "qubits": [12, 16, 20], "shots": [1, 1000, 100000], "runs": 3 },
+    { "id": "SV-G02", "track": "sv", "category": "G", "desc": "Dynamic mid-circuit measure + reset + conditional ops", "qubits": 16, "midMeasures": [1, 5, 20], "runs": 3 },
+    { "id": "SV-H01", "track": "sv", "category": "H", "desc": "Numerical echo (U * U^dagger) stability f64 vs f32", "qubits": [10, 14], "depths": [50, 500, 1500], "runs": 2 },
+
+    { "id": "DM-B01", "track": "dm", "category": "B", "desc": "Noisy 3L Brickwork Ansatz DM scaling (f64 & f32)", "qubits": [2, 4, 6, 8, 10, 12], "precisions": ["float64", "float32"], "runs": 3 },
+    { "id": "DM-E01", "track": "dm", "category": "E", "desc": "Structured noisy DM families: GHZ, W-state, QFT, VQE-HEA, QAOA", "qubits": [6, 8, 10, 12], "families": ["ghz", "wstate", "qft", "vqe_hea", "qaoa"], "runs": 2 },
+    { "id": "DM-F01", "track": "dm", "category": "F", "desc": "Quadratic O(4^n) memory audit & parallel zero-init", "qubits": [8, 10, 11, 12, 13], "precisions": ["float64", "float32"], "runs": 2 },
+    { "id": "DM-I01", "track": "dm", "category": "I", "desc": "DM primitives: trace, purity, entropy, expectationValue, partialTrace, fidelity", "qubits": [4, 6, 7, 10, 12], "runs": 3 },
+    { "id": "DM-J01", "track": "dm", "category": "J", "desc": "Noise channels: depol, pauli, ampDamp, phaseDamp, thermal T2<=T1 & T1<T2<=2T1, customKraus", "qubits": [6, 9, 11], "channels": ["depol", "pauli", "ampDamp", "phaseDamp", "thermal_le", "thermal_gt", "customKraus"], "runs": 3 },
+    { "id": "DM-J02", "track": "dm", "category": "J", "desc": "Un-specialized 2Q noisy gates (cz, cp, xx + depol2q) vs fused cx+depol2q", "qubits": [6, 8, 10, 12], "gates": ["cx", "cz", "cp", "xx"], "runs": 2 },
+    { "id": "DM-J03", "track": "dm", "category": "J", "desc": "ReadoutError + multishot sampling accuracy & throughput", "qubits": [6, 10], "shots": [1000, 100000], "runs": 3 },
+    { "id": "DM-TR01", "track": "dm", "category": "B/J", "desc": "statevector_trajectory vs exact density_matrix crossover", "qubits": [8, 10, 12, 14, 16], "shots": [256, 1024], "runs": 2 },
+
+    { "id": "STRESS-01", "track": "stress", "category": "K", "desc": "MemoryLimitError guards, 50k-gate IR stress, AbortSignal & post-OOM recovery", "runs": 1 },
+    { "id": "THRU-01", "track": "thru", "category": "L", "desc": "Sustained throughput: 300 pooled vs fresh vs varying-n circuits", "svQubits": 12, "dmQubits": 7, "iterations": 300 },
+    { "id": "BROW-01", "track": "browser", "category": "M", "desc": "Cross-browser COOP/COEP, fallback, WebGPU SV+DM, and Main-Thread TBT", "svQubits": [11, 18], "dmQubits": [8, 10] }
+  ]
+}

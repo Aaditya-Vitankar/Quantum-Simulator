@@ -1,12 +1,12 @@
 /**
- * Multi-threaded WebAssembly SIMD Execution Runtime (Web Workers / Node worker_threads).
- * Shares StateBuffer's WebAssembly.Memory (SharedArrayBuffer) across worker threads and
- * executes whole batches of unitary IR operations with lockstep Atomics barriers.
+ * Multi-threaded WebAssembly SIMD Execution Runtime (Statevector & Density Matrix Simulators).
+ * Shares StateBuffer's WebAssembly.Memory (SharedArrayBuffer) across Web Workers / Node worker_threads
+ * and executes batches of unitary, superoperator, and noise IR operations with lockstep Atomics barriers.
  */
 
 import { WASM_BASE64 } from "../kernels/wasm-bytes.js";
 import { applyOpOnViewJS } from "../kernels/wasm-backend.js";
-import { applyResetQubit } from "../kernels/js-kernels.js";
+import { applyResetQubit } from "../kernels/statevector-kernels.js";
 import { WASM_HEADER_BYTES } from "../memory/state-buffer.js";
 import { detectCapabilities } from "../memory/capability-probe.js";
 import { CapabilityError, ExecutionTimeoutError } from "../errors.js";
@@ -15,7 +15,10 @@ const HDR_PREEXP_FLAG_BYTE = 13824;
 
 const PARALLEL_KINDS = new Set([
   "x", "y", "z", "s", "sdg", "phase1q", "h", "rx", "ry", "rz", "u2x2",
-  "cx", "cz", "cp", "swap", "ccx", "cswap", "mcx", "cu2x2", "diagn", "matn"
+  "cx", "cz", "cp", "swap", "xx", "yy", "zz", "sub0110",
+  "ccx", "cswap", "mcx", "cu2x2", "diagn", "matn",
+  "dm_depolarize1q", "dm_reset", "dm_depolarize2q", "dm_cx_depol2q", "dm_cp2q",
+  "dm_swap2q", "dm_fused_cx_2q", "dm_zero_init"
 ]);
 
 function canRunInWasmWorker(op, numQubits, _precision) {
@@ -108,6 +111,8 @@ function getFullK(op, n) {
     case "h": case "rx": case "ry": case "rz": case "u2x2":
       return 1 << (n - 1);
     case "cx": case "cz": case "cp": case "swap":
+    case "xx": case "yy": case "zz": case "sub0110":
+    case "dm_depolarize1q": case "dm_reset":
       return 1 << (n - 2);
     case "ccx":
     case "cswap":
@@ -115,6 +120,14 @@ function getFullK(op, n) {
     case "mcx":
     case "cu2x2":
       return 1 << (n - op.allQubits.length);
+    case "dm_depolarize2q":
+    case "dm_cx_depol2q":
+    case "dm_cp2q":
+    case "dm_swap2q":
+    case "dm_fused_cx_2q":
+      return 1 << (n - 4);
+    case "dm_zero_init":
+      return 1 << n;
     case "diagn":
     case "matn":
       return 1 << (n - op.qubits.length);
@@ -127,6 +140,7 @@ function prepareHeader(op, ex, precision) {
   const expandFn = precision === "float64" ? ex.expand_mat_f64 : ex.expand_mat_f32;
   switch (op.kind) {
     case "u2x2":
+    case "sub0110":
       hdrF64.set(op.mat, 0);
       break;
     case "ccx":
@@ -156,15 +170,29 @@ function prepareHeader(op, ex, precision) {
         if (expandFn) expandFn(1 << (op.qubits.length * 2));
       }
       break;
+    case "dm_fused_cx_2q":
+      if (op.sC) hdrF64.set(op.sC, 0);
+      if (op.sT) hdrF64.set(op.sT, 32);
+      if (expandFn) expandFn(32);
+      break;
   }
 }
 
 function computeRange(op, fullK, id, totalW) {
   if (fullK <= 0) return [0, 0];
   let activeW = totalW;
+  let minPerWorker = 4096;
+  if (op.kind === "matn" && op.qubits.length >= 3) minPerWorker = 256;
+  else if (
+    op.kind === "matn" || op.kind === "diagn" ||
+    op.kind === "dm_fused_cx_2q" || op.kind === "dm_cx_depol2q" ||
+    op.kind === "dm_depolarize2q" || op.kind === "cu2x2" ||
+    op.kind === "mcx" || op.kind === "ccx" || op.kind === "cswap"
+  ) {
+    minPerWorker = 1024;
+  }
   if (fullK < 256) activeW = 1;
-  else if (op.kind === "matn" && op.qubits.length === 4 && activeW > 4) activeW = 4;
-  else if (op.kind === "matn" && op.qubits.length === 3 && activeW > 8) activeW = 8;
+  else activeW = Math.max(1, Math.min(totalW, Math.floor(fullK / minPerWorker) || 1));
 
   if (id >= activeW) return [0, 0];
   if (activeW === 1) return [0, fullK];
@@ -197,6 +225,10 @@ function execSlice(op, ex, precision, startK, endK) {
     case "cz": (isF64 ? ex.apply_cz_f64 : ex.apply_cz_f32)(DATA_PTR, op.q0, op.q1, startK, endK); return;
     case "cp": (isF64 ? ex.apply_cp_f64 : ex.apply_cp_f32)(DATA_PTR, op.q0, op.q1, op.cosL, op.sinL, startK, endK); return;
     case "swap": (isF64 ? ex.apply_swap_f64 : ex.apply_swap_f32)(DATA_PTR, op.q0, op.q1, startK, endK); return;
+    case "xx": (isF64 ? ex.apply_xx_f64 : ex.apply_xx_f32)(DATA_PTR, op.q0, op.q1, op.theta, startK, endK); return;
+    case "yy": (isF64 ? ex.apply_yy_f64 : ex.apply_yy_f32)(DATA_PTR, op.q0, op.q1, op.theta, startK, endK); return;
+    case "zz": (isF64 ? ex.apply_zz_f64 : ex.apply_zz_f32)(DATA_PTR, op.q0, op.q1, op.theta, startK, endK); return;
+    case "sub0110": (isF64 ? ex.apply_sub0110_f64 : ex.apply_sub0110_f32)(DATA_PTR, HDR_PTR, op.q0, op.q1, startK, endK); return;
     case "ccx": (isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32)(DATA_PTR, 3, (1 << op.c0) | (1 << op.c1), 1 << op.tgt, startK, endK); return;
     case "cswap": (isF64 ? ex.apply_cswap_f64 : ex.apply_cswap_f32)(DATA_PTR, 1 << op.q0, 1 << op.q1, 1 << op.ctrl, startK, endK); return;
     case "mcx": (isF64 ? ex.apply_mcx_f64 : ex.apply_mcx_f32)(DATA_PTR, op.allQubits.length, op.onesMask, 1 << op.tgt, startK, endK); return;
@@ -209,6 +241,53 @@ function execSlice(op, ex, precision, startK, endK) {
         const scratchPtr = HDR_THREAD_SCRATCH_BYTES + workerId * 512;
         (isF64 ? ex.apply_mat_n_f64 : ex.apply_mat_n_f32)(DATA_PTR, op.qubits.length, scratchPtr, startK, endK);
       }
+      return;
+    case "dm_depolarize1q": {
+      const p = op.p;
+      (isF64 ? ex.dm_depolarize1q_f64 : ex.dm_depolarize1q_f32)(
+        DATA_PTR, op.q, op.qCol, 1 - p * 0.5, p * 0.5, 1 - p, startK, endK
+      );
+      return;
+    }
+    case "dm_reset":
+      (isF64 ? ex.dm_reset1q_f64 : ex.dm_reset1q_f32)(DATA_PTR, op.q, op.qCol, startK, endK);
+      return;
+    case "dm_depolarize2q": {
+      const p = op.p;
+      (isF64 ? ex.dm_depolarize2q_f64 : ex.dm_depolarize2q_f32)(
+        DATA_PTR, op.q0, op.q1, op.q0Col, op.q1Col, 1 - p, 0.25 * p, startK, endK
+      );
+      return;
+    }
+    case "dm_cx_depol2q": {
+      const p = op.p || 0;
+      (isF64 ? ex.dm_cx_depol2q_f64 : ex.dm_cx_depol2q_f32)(
+        DATA_PTR, op.ctrl, op.tgt, op.ctrlCol, op.tgtCol, 1 - p, 0.25 * p, p !== 0 ? 1 : 0, startK, endK
+      );
+      return;
+    }
+    case "dm_cp2q":
+      (isF64 ? ex.dm_cp2q_f64 : ex.dm_cp2q_f32)(
+        DATA_PTR, op.q0, op.q1, op.q0Col, op.q1Col, op.cosL, op.sinL, startK, endK
+      );
+      return;
+    case "dm_swap2q":
+      (isF64 ? ex.dm_swap2q_f64 : ex.dm_swap2q_f32)(
+        DATA_PTR, op.q0, op.q1, op.q0Col, op.q1Col, startK, endK
+      );
+      return;
+    case "dm_fused_cx_2q": {
+      const p = op.p || 0;
+      const flags = (op.sC ? 1 : 0) | (op.sT ? 2 : 0) | (p !== 0 ? 4 : 0);
+      const scratchPtr = HDR_THREAD_SCRATCH_BYTES + workerId * 512;
+      (isF64 ? ex.dm_fused_cx_2q_f64 : ex.dm_fused_cx_2q_f32)(
+        DATA_PTR, op.ctrl, op.tgt, op.ctrlCol, op.tgtCol,
+        1 - p, 0.25 * p, flags, scratchPtr, startK, endK
+      );
+      return;
+    }
+    case "dm_zero_init":
+      (isF64 ? ex.dm_zero_init_f64 : ex.dm_zero_init_f32)(DATA_PTR, startK, endK);
       return;
   }
 }
@@ -249,7 +328,10 @@ function handleMessage(msg) {
           Atomics.store(syncI32, 1, stepVal);
           Atomics.notify(syncI32, 1);
         } else {
-          let cur;
+          let cur = Atomics.load(syncI32, 1);
+          for (let spin = 0; spin < 400 && cur < stepVal && Atomics.load(syncI32, 2) === 0; spin++) {
+            cur = Atomics.load(syncI32, 1);
+          }
           while ((cur = Atomics.load(syncI32, 1)) < stepVal && Atomics.load(syncI32, 2) === 0) {
             Atomics.wait(syncI32, 1, cur);
           }
@@ -263,7 +345,10 @@ function handleMessage(msg) {
         const targetDone = (i + 1) * numWorkers;
         const prev = Atomics.add(syncI32, 0, 1);
         if (workerId === 0) {
-          let curDone;
+          let curDone = Atomics.load(syncI32, 0);
+          for (let spin = 0; spin < 400 && curDone < targetDone && Atomics.load(syncI32, 2) === 0; spin++) {
+            curDone = Atomics.load(syncI32, 0);
+          }
           while ((curDone = Atomics.load(syncI32, 0)) < targetDone && Atomics.load(syncI32, 2) === 0) {
             Atomics.wait(syncI32, 0, curDone);
           }
@@ -316,7 +401,7 @@ function loadNodeWorkerThreads() {
 export class WorkerPoolExecutor {
   constructor(numWorkers) {
     const caps = detectCapabilities();
-    const defaultWorkers = Math.max(1, Math.min(caps.logicalCores || 4, 8));
+    const defaultWorkers = Math.max(1, Math.min(caps.logicalCores || 4, 16));
     this.numWorkers = numWorkers || defaultWorkers;
     this.workers = [];
     this.isNode = typeof Worker === "undefined";

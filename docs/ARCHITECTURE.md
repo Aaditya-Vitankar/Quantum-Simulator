@@ -1,49 +1,56 @@
-# Quantum Statevector Simulator — Technical Architecture
+# Quantum Statevector & Density Matrix Simulator — Technical Architecture
 
 ## 1. Layered Module Architecture
 
-The codebase is organized into cleanly decoupled layers with zero external runtime dependencies:
+The codebase is organized into cleanly decoupled layers covering both the **Statevector Simulator**, **Density Matrix Simulator**, and **Hybrid Trajectory Runner** with zero external runtime dependencies:
 
 ```text
 src/
-├── errors.js                      # Typed error hierarchy (ValidationError, MemoryLimitError, etc.)
-├── index.js                       # Public ESM entry point (QuantumCircuit, engine utilities, errors)
-├── index.cjs                      # CommonJS shim with ESM-to-UMD fallback for Node 18/20/22+
+├── errors.js                              # Shared typed error hierarchy (ValidationError, MemoryLimitError, etc.)
+├── index.js                               # Public ESM entry point (QuantumCircuit, NoiseModel, errors, utilities)
+├── index.cjs                              # CommonJS shim with ESM-to-UMD fallback for Node 18/20/22+
 ├── math/
-│   ├── safe-expr.js               # Safe recursive-descent math expression parser & evaluator (no eval)
-│   └── complex-matrix.js          # Complex matrix algebra, unitarity checks, Euler ZYZ, gate matrices
+│   ├── safe-expr.js                       # Shared recursive-descent math expression parser & evaluator (no eval)
+│   └── complex-matrix.js                  # Shared complex matrix algebra, unitarity checks, Euler ZYZ
 ├── ir/
-│   ├── gate-definitions.js        # 55 built-in gate definitions & multi-format alias tables
-│   ├── circuit-ir.js              # Compact flat IR (op type, targets, controls, matrices, creg conditions)
-│   └── optimizer.js               # Identity/barrier elimination, gate cancellation, diagonal & cost-based fusion
+│   ├── gate-definitions.js                # Shared 55 built-in gate definitions & multi-format alias tables
+│   ├── circuit-ir.js                      # Shared compact flat IR (op type, targets, controls, matrices, creg conditions)
+│   ├── statevector-optimizer.js           # Statevector Simulator: dead-op removal, commuting pack & unitary fusion
+│   └── density-matrix-optimizer.js        # Density Matrix Simulator: superoperator fusion & specialized 2Q lowering
 ├── memory/
-│   ├── capability-probe.js        # Runtime detection (WASM, SIMD, SAB, Workers, WebGPU, cores, RAM)
-│   └── state-buffer.js            # Memory estimation, safety limits, aligned buffer pooling & cleanup
+│   ├── capability-probe.js                # Shared runtime detection (WASM, SIMD, SAB, Workers, WebGPU, cores, RAM)
+│   └── state-buffer.js                    # Shared Statevector (2^n) & Density Matrix (4^n) memory pooling & limits
+├── noise/
+│   ├── quantum-errors.js                  # Density Matrix & Trajectory: CPTP Kraus channels, Choi solver, ReadoutError
+│   └── noise-model.js                     # Density Matrix & Trajectory: NoiseModel per-gate & per-qubit rule container
 ├── kernels/
-│   ├── js-kernels.js              # High-speed TypedArray specialized & fused N-qubit JS kernels
-│   ├── wasm-bytes.js              # Precompiled WASM SIMD, threaded SIMD & scalar binaries (from scripts/build-wasm.js)
-│   └── wasm-backend.js            # WASM & WASM-SIMD execution backend + memory bridge
+│   ├── statevector-kernels.js             # Statevector Simulator: TypedArray specialized & fused N-qubit JS kernels
+│   ├── density-matrix-kernels.js          # Density Matrix Simulator: 2n unitary lowering, reset, depolarize & O(2^n) readout
+│   ├── wasm-bytes.js                      # Shared precompiled WASM binaries (SIMD, threaded SIMD, scalar)
+│   └── wasm-backend.js                    # Shared WASM & WASM-SIMD execution backend + memory bridge
 ├── sampling/
-│   └── measurement.js             # Probabilities, partial trace, collapse, single-pass sorted CDF sampling
+│   ├── statevector-measurement.js         # Statevector Simulator: probabilities, collapse, sorted CDF sampling & PRNG
+│   └── density-matrix-metrics.js          # Density Matrix Simulator: expectationValue, fidelity, entropy, reduced DM
 ├── workers/
-│   ├── webgpu-backend.js          # Optional WGSL WebGPU compute backend (float32, async execution)
-│   └── worker-runtime.js          # SharedArrayBuffer parallel worker pool (browser Web Worker & Node worker_threads)
+│   ├── webgpu-backend.js                  # Shared WGSL WebGPU compute backend (float32 Statevector & vectorized DM)
+│   ├── worker-runtime.js                  # Shared SharedArrayBuffer worker pool (up to 16 workers, Statevector & DM)
+│   └── trajectory-runner.js               # Hybrid Monte Carlo wavefunction unraveling runner (noisy n = 14..26)
 ├── backends/
-│   └── backend-selector.js        # Adaptive capability-driven backend selection & fallback
-├── parsers/
-│   ├── qasm-parser.js             # Zero-dependency OpenQASM 2.0 lexer/parser & custom gate expander
-│   ├── quil-parser.js             # Quil parser (gates, DEFGATE, DEFCIRCUIT, DECLARE, MEASURE, RESET, FENCE)
-│   ├── qobj-parser.js             # Qobj JSON importer (bfunc, conditionals, measure)
-│   ├── ionq-parser.js             # IonQ JSON importer
-│   └── raw-serializer.js          # Raw program serializer & importer (importRaw / exportRaw)
-├── exporters/
-│   ├── expr-format.js             # Safe AST expression formatting & Jupyter notebook builders
-│   ├── gate-metadata.js           # Export metadata templates for Qiskit, Cirq, CUDA-Q, Q#, Braket, QuEST, PyQuil, AQASM, SVG
-│   ├── code-exporters.js          # Multi-target code generators (QASM, Quil, JS, Qiskit, CUDA-Q, Cirq, TFQ, Q#, QuEST, PyQuil, AQASM, Braket)
-│   └── json-svg-exporters.js      # Qobj, IonQ, Quirk, Generator dataset & themed SVG circuit renderers
+│   └── backend-selector.js                # Shared adaptive capability-driven backend selection & fallback
+├── parsers/                               # Shared circuit importers
+│   ├── qasm-parser.js                     # Zero-dependency OpenQASM 2.0 lexer/parser & custom gate expander
+│   ├── quil-parser.js                     # Quil parser (gates, DEFGATE, DEFCIRCUIT, DECLARE, MEASURE, RESET, FENCE)
+│   ├── qobj-parser.js                     # Qobj JSON importer (bfunc, conditionals, measure)
+│   ├── ionq-parser.js                     # IonQ JSON importer
+│   └── raw-serializer.js                  # Raw program serializer & importer (importRaw / exportRaw)
+├── exporters/                             # Shared code, JSON, & SVG exporters
+│   ├── expr-format.js                     # Safe AST expression formatting & Jupyter notebook builders
+│   ├── gate-metadata.js                   # Export metadata templates for Qiskit, Cirq, CUDA-Q, Q#, Braket, QuEST, PyQuil, AQASM, SVG
+│   ├── code-exporters.js                  # Multi-target code generators (QASM, Quil, JS, Qiskit, CUDA-Q, Cirq, TFQ, Q#, QuEST, PyQuil, AQASM, Braket)
+│   └── json-svg-exporters.js              # Qobj, IonQ, Quirk, Generator dataset & themed SVG circuit renderers
 └── compat/
-    ├── state-proxy.js             # Zero-copy lazy Proxy exposing sparse circuit.state dictionary semantics
-    └── quantum-circuit.js         # Primary public QuantumCircuit API orchestration class
+    ├── state-proxy.js                     # Zero-copy lazy Proxy exposing sparse circuit.state dictionary semantics
+    └── quantum-circuit.js                 # Primary public QuantumCircuit facade for Statevector, DM, & Trajectory engines
 ```
 
 ---
@@ -100,7 +107,7 @@ src/
 3. **Diagonal Gate Fusion:**
    - Combine adjacent commuting diagonal gates (`rz`, `u1`, `s`, `t`, `z`, `cu1`, `cz`, `zz`, `crz`, etc.) acting on `<= maxDiagQubits` into a single diagonal operation (accelerating QFT and QAOA/Ising workloads).
 4. **Cost-Based N-Qubit Fusion (`float32` & `float64`):**
-   - Enabled above `fusionThreshold` (`10` default; `maxFusedQubits = 4` default on CPU WASM/JS, capped to `2` on WebGPU) using a bounded dynamic-programming cost model balancing memory bandwidth against `2^{2k}` compute cost. Both `float32` (`f32x4` paired 2-block SIMD) and `float64` (`f64x2` SIMD) execute fused `2Q`/`3Q`/`4Q` unitary and diagonal kernels natively across worker threads.
+   - Enabled above `fusionThreshold` (`12` default; `maxFusedQubits = 4` default on CPU WASM/JS, capped to `2` for `n < 16` unless `fusionThreshold === 2` and capped to `2` on WebGPU) using a bounded dynamic-programming cost model balancing memory bandwidth against `2^{2k}` compute cost. Both `float32` (`f32x4` paired 2-block SIMD) and `float64` (`f64x2` SIMD) execute fused `2Q`/`3Q`/`4Q` unitary and diagonal (`diagn`, including diagonal `matn` detection) kernels natively across worker threads.
 
 ---
 
@@ -114,11 +121,11 @@ At startup, `CapabilityProbe` inspects the runtime environment (browser or Node.
 | `wasm-simd` | WASM + `v128` SIMD | Yes (once compiled / sync if allowed) | Yes | `n = 8..15` single-thread |
 | `wasm` | WASM baseline | Yes | Yes | Older runtimes without WASM SIMD |
 | `js` | Always available | Yes | Yes | Small circuits (`n <= 7`) & universal fallback |
-| `webgpu` | `navigator.gpu` adapter + device | No (GPU is async) | Yes (deep `float32`, `n >= 16`, `opCount >= 40`) | Large deep `float32` circuits within `maxStorageBufferBindingSize` |
+| `webgpu` | `navigator.gpu` adapter + device | No (GPU is async) | Yes (deep `float32`, `n >= 22`, `opCount >= 80`) | Large deep `float32` circuits within `maxStorageBufferBindingSize` |
 
 **Selection Policy:**
 - Small circuits (`n <= 7`, `<= 128` amplitudes): `js` backend avoids WASM call/marshaling overhead for sub-millisecond circuits.
-- Async `float32` GPU candidates (`n >= 16`, `opCount >= 40` within WebGPU storage limits): `webgpu`.
+- Async `float32` GPU candidates (`n >= 22`, `opCount >= 80` within WebGPU storage limits): `webgpu`.
 - Async multi-core (`n >= parallelThreshold`): `wasm-threads`.
 - Medium circuits (`8 <= n < parallelThreshold`): `wasm-simd` -> `wasm` -> `js`.
 - Pinning an unavailable backend explicitly throws `CapabilityError`.
@@ -139,7 +146,18 @@ At startup, `CapabilityProbe` inspects the runtime environment (browser or Node.
 ## 6. Build Pipeline & Distribution Bundles
 
 1. **`npm run build:wasm`** (`scripts/build-wasm.js`): Synthesizes WebAssembly Text (WAT) kernels for `simd`, `simdThreads`, and `scalar`, compiles via `wabt`, and embeds compact base64 binaries directly inside `src/kernels/wasm-bytes.js` for zero-fetch synchronous/asynchronous loading.
-2. **`npm run build:bundle`** (`scripts/build-bundle.js`): Traces all 27 ESM modules from `src/index.js` and emits standalone zero-dependency targets:
+2. **`npm run build:bundle`** (`scripts/build-bundle.js`): Traces all 33 ESM modules from `src/index.js` and emits standalone zero-dependency targets:
    - `dist/quantum-simulator.js` — Native ESM bundle (`export default`, named exports)
    - `dist/quantum-simulator.umd.js` — Browser UMD (`window.QuantumCircuit`) / AMD / CJS
    - `dist/quantum-simulator.umd.cjs` — Node.js CommonJS entrypoint referenced by `package.json` (`main`, `require`)
+
+---
+
+## Density Matrix & Quantum Noise Architecture
+
+When `method: "density_matrix"` is enabled, an $n$-qubit density matrix $\rho \in \mathbb{C}^{2^n \times 2^n}$ is stored in column-major vectorized form $|\rho\rangle\rangle \in \mathbb{C}^{2^{2n}}$ (`flatIdx = row | (col << n)`), reusing the existing `StateBuffer` ($2n$-qubit layout, default `maxQubits: 13` in `float64` = `1 GiB`) and backend executors (`JS`, `WASM-SIMD`, `WASM-Threads`, and `WebGPU` in `float32`).
+
+- **Noise Channels & Superoperators (`src/noise/quantum-errors.js`, `src/noise/noise-model.js`)** — Implements `QuantumError` (CPTP Kraus validation + superoperator construction $S = \sum_m K_m^* \otimes K_m$ in doubled LSB wire order `[q, q + n]`), `ReadoutError`, `depolarizingError`, `pauliError`, `bitFlipError`, `phaseFlipError`, `bitPhaseFlipError`, `amplitudeDampingError`, `phaseDampingError`, `thermalRelaxationError` (including $4 \times 4$ Choi matrix Jacobi eigendecomposition for $T_1 < T_2 \le 2T_1$), `resetError`, `coherentUnitaryError`, and `NoiseModel`.
+- **Density Matrix Kernels (`src/kernels/density-matrix-kernels.js` + `scripts/build-wasm.js`)** — Implements unitary expansion to $2n$ qubits ($U^*_{\text{col}} \otimes U_{\text{row}}$), mixed-state projective measurement & reset, $O(2^n)$ diagonal probability extraction, $O(2^n)$ 1Q partial trace, and specialized WASM `v128` SIMD kernels (`dm_depolarize1q_f64/f32`, `dm_depolarize2q_f64/f32`, `dm_cx_depol2q_f64/f32`, `dm_fused_cx_2q_f64/f32`, `dm_cp2q_f64/f32`, `dm_swap2q_f64/f32`, `dm_reset1q_f64/f32`, `dm_zero_init_f64/f32`).
+- **Selective DM Optimizer (`src/ir/density-matrix-optimizer.js`)** — Fuses consecutive ideal unitary runs, commutes and merges 1Q unitaries/superoperators across columns, absorbs 1Q superoperators and 2Q depolarizing noise directly into `dm_fused_cx_2q` / 4-wire superoperator passes across `cx`, `cz`, `cp`, `swap`, `xx`, `yy`, `zz`, `sub0110`, and `cu2x2`, merges consecutive 4-wire 2Q superoperators, lowers `cp`/`swap` to single-pass 2Q DM kernels, and expands to `4x4` `matn` ops when targeting `WebGPU` (`allowCustomDMKernels: false`).
+- **Metrics & Trajectory Fallback (`src/sampling/density-matrix-metrics.js`, `src/workers/trajectory-runner.js`)** — Provides `trace()`, `purity()` (accelerated via WASM SIMD `norm()` on WASM-backed density matrices), `entropy()`, `expectationValue()`, `stateFidelity()`, and `statevector_trajectory` Monte Carlo unraveling (using pre-resolved noise lookups and `wasm-simd` for `n >= 6`) for large noisy circuits ($n > 13$).
